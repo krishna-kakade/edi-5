@@ -234,7 +234,11 @@ def evaluate_authenticity(
     # AI Detector bullet
     if ai_res.get("status") == "success" and ai_res.get("ai_probability") is not None:
         ai_p = ai_res["ai_probability"] * 100
-        evidence_bullets.append(f"Experimental AI-generation baseline calculated an estimated probability of {ai_p:.1f}%.")
+        model_label = ai_res.get("model_name", "AI detector")
+        if ai_res.get("is_experimental"):
+            evidence_bullets.append(f"Experimental AI-generation heuristic baseline calculated an estimated probability of {ai_p:.1f}%.")
+        else:
+            evidence_bullets.append(f"Pretrained neural vision classifier ({model_label}) estimated a {ai_p:.1f}% synthetic/AI-generation probability.")
 
     # OCR / Claim bullet
     if ocr_res.get("text"):

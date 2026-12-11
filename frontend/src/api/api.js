@@ -42,6 +42,16 @@ export const triggerDemoMode = async () => {
   return res.data;
 };
 
+export const listAnalyses = async (limit = 15) => {
+  const res = await client.get(`/analyses?limit=${limit}`);
+  return res.data;
+};
+
+export const deleteAnalysis = async (analysisId) => {
+  const res = await client.delete(`/analysis/${analysisId}`);
+  return res.data;
+};
+
 export const getArtifactUrl = (analysisId, filename) => {
   return `${API_BASE}/analysis/${analysisId}/artifact/${filename}`;
 };

@@ -82,11 +82,11 @@ export default function Navbar({ healthStatus, onTriggerDemo, isAnalyzing, onRes
             onClick={onTriggerDemo}
             disabled={isAnalyzing}
             className="btn-secondary"
-            title="Load sample precomputed forensic investigation"
+            title="Run live forensic pipeline on a bundled sample case"
             style={{ fontSize: '0.82rem', padding: '0.45rem 0.85rem' }}
           >
             <Sparkles size={14} color="var(--accent-blue)" />
-            <span>Load Demo Case</span>
+            <span>Run Sample Case</span>
           </button>
 
           {/* New investigation reset */}

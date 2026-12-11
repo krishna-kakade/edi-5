@@ -18,12 +18,21 @@ except ImportError:
 
 
 def clean_text(raw_text: str) -> str:
-    """Removes irregular OCR artifacts and extra whitespace."""
+    """Preserves paragraph/line boundaries while normalizing irregular OCR spacing."""
     if not raw_text:
         return ""
-    text = re.sub(r'[\r\n\t]+', ' ', raw_text)
-    text = re.sub(r'\s{2,}', ' ', text)
-    return text.strip()
+    lines = []
+    for line in re.split(r'[\r\n]+', raw_text):
+        cleaned_line = re.sub(r'[\t]+', ' ', line)
+        cleaned_line = re.sub(r'\s{2,}', ' ', cleaned_line).strip()
+        if cleaned_line:
+            # Treat trailing OCR colon/semicolon at end of a paragraph block as sentence boundary
+            if cleaned_line[-1] in ":;":
+                cleaned_line = cleaned_line[:-1] + "."
+            elif cleaned_line[-1] not in ".!?":
+                cleaned_line += "."
+            lines.append(cleaned_line)
+    return " ".join(lines).strip()
 
 
 def extract_claims_and_entities(text: str) -> Dict[str, Any]:
@@ -52,7 +61,10 @@ def extract_claims_and_entities(text: str) -> Dict[str, Any]:
     doc = nlp(cleaned)
 
     # 1. Named Entity Extraction
-    target_labels = {"PERSON", "ORG", "GPE", "DATE", "EVENT", "NORP", "MONEY"}
+    target_labels = {
+        "PERSON", "ORG", "GPE", "LOC", "FAC", "DATE", "EVENT",
+        "NORP", "MONEY", "LANGUAGE", "PERCENT", "QUANTITY"
+    }
     entities: List[Dict[str, str]] = []
     
     for ent in doc.ents:
@@ -83,9 +95,13 @@ def extract_claims_and_entities(text: str) -> Dict[str, Any]:
                 subj = token.text
                 break
 
-        if has_verb:
+        if has_verb and len(sent_text.split()) >= 4:
+            # Clean trailing OCR colons and strip leading ALL-CAPS infographic headers (e.g. "CAPITAL CITY Mumbai ")
+            claim_clean = sent_text.replace(":", ",").strip().rstrip(",")
+            if not claim_clean.endswith((".", "!", "?")):
+                claim_clean += "."
             claims.append({
-                "claim_text": sent_text,
+                "claim_text": claim_clean,
                 "subject": subj or "Unspecified",
                 "entities": sent_ents,
                 "has_named_entities": len(sent_ents) > 0

@@ -30,4 +30,17 @@ class AnalysisDetailResponse(BaseModel):
     is_demo: bool = False
     error_message: Optional[str] = None
 
+class AnalysisListItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    original_filename: str
+    created_at: datetime
+    status: str
+    overall_score: Optional[float] = None
+    authenticity_status: Optional[str] = None
+    ai_probability: Optional[float] = None
+    is_demo: bool = False
+
+
 AnalysisResponse = AnalysisDetailResponse

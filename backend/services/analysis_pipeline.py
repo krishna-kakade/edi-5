@@ -6,6 +6,7 @@ logging, and database persistence.
 """
 
 from pathlib import Path
+import datetime
 import logging
 from typing import Dict, Any, Optional
 import traceback
@@ -187,10 +188,18 @@ def run_analysis_pipeline(analysis_id: str, file_path_str: str, original_filenam
         json_report_path = REPORTS_DIR / f"{analysis_id}.json"
         pdf_report_path = REPORTS_DIR / f"{analysis_id}.pdf"
 
+        rec_existing = db.query(AnalysisRecord).filter(AnalysisRecord.id == analysis_id).first()
+        created_ts = (
+            rec_existing.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+            if rec_existing and rec_existing.created_at
+            else datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        )
+
         report_context = {
             "id": analysis_id,
             "filename": Path(file_path_str).name,
             "original_filename": original_filename,
+            "created_at": created_ts,
             "status": "completed",
             "overall_score": decision_res.get("overall_score"),
             "authenticity_status": decision_res.get("authenticity_status"),

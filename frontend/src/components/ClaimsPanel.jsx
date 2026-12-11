@@ -74,12 +74,24 @@ export default function ClaimsPanel({ claims }) {
 
               {/* Provider & Source */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.74rem', color: 'var(--text-dim)', paddingTop: '0.35rem', borderTop: '1px solid rgba(255,255,255,0.05)' }}>
-                <span>Provider: <strong style={{ color: 'var(--text-muted)' }}>{item.provider || 'Local Knowledge'}</strong></span>
+                <span>Provider: <strong style={{ color: 'var(--text-muted)' }}>{item.provider || 'Wikipedia + NLI'}</strong></span>
                 {item.source && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', color: 'var(--accent-blue)' }}>
-                    <span>Source: {item.source}</span>
-                    <ExternalLink size={11} />
-                  </div>
+                  item.source.startsWith('http') ? (
+                    <a
+                      href={item.source}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', color: 'var(--accent-blue)', textDecoration: 'underline' }}
+                    >
+                      <span>View Source</span>
+                      <ExternalLink size={11} />
+                    </a>
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', color: 'var(--accent-blue)' }}>
+                      <span>Source: {item.source}</span>
+                      <ExternalLink size={11} />
+                    </div>
+                  )
                 )}
               </div>
             </div>

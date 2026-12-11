@@ -10,9 +10,21 @@ import EvidenceSummary from '../components/EvidenceSummary';
 import { ArrowLeft, Clock, FileText } from 'lucide-react';
 
 export default function Analysis({ analysisData, isAnalyzing, currentStep, onReset }) {
-  if (isAnalyzing || !analysisData || analysisData.status === 'processing') {
+  if (isAnalyzing || !analysisData || analysisData.status === 'processing' || analysisData.status === 'failed') {
     return (
       <div className="container" style={{ padding: '3rem 0' }}>
+        {analysisData?.status === 'failed' && (
+          <div style={{ maxWidth: '620px', margin: '0 auto 1rem' }}>
+            <button
+              onClick={onReset}
+              className="btn-secondary"
+              style={{ padding: '0.45rem 1rem', fontSize: '0.85rem' }}
+            >
+              <ArrowLeft size={16} />
+              <span>Back to Upload</span>
+            </button>
+          </div>
+        )}
         <AnalysisProgress
           currentStep={currentStep}
           status={analysisData?.status || 'processing'}
@@ -125,6 +137,7 @@ export default function Analysis({ analysisData, isAnalyzing, currentStep, onRes
         }}>
           <OCRPanel
             ocrData={modules.ocr}
+            entities={modules.nlp?.entities}
             artifactUrl={analysisData.artifacts?.ocr}
           />
           <ClaimsPanel

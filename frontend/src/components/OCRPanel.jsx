@@ -1,12 +1,23 @@
 import React, { useState } from 'react';
 import { Type, Copy, Check, FileQuestion } from 'lucide-react';
 
-export default function OCRPanel({ ocrData, artifactUrl }) {
+export default function OCRPanel({ ocrData, entities, artifactUrl }) {
   const [copied, setCopied] = useState(false);
 
   if (!ocrData) return null;
 
   const hasText = Boolean(ocrData.text && ocrData.text.trim().length > 0);
+  const uniqueEntities = [];
+  const seenEnt = new Set();
+  if (Array.isArray(entities)) {
+    for (const ent of entities) {
+      const key = `${ent.text}|${ent.label}`;
+      if (ent.text && !seenEnt.has(key)) {
+        seenEnt.add(key);
+        uniqueEntities.push(ent);
+      }
+    }
+  }
 
   const handleCopy = () => {
     if (ocrData.text) {
@@ -59,6 +70,32 @@ export default function OCRPanel({ ocrData, artifactUrl }) {
             <span>Confidence: <strong style={{ color: '#fff' }}>{ocrData.confidence || 0}%</strong></span>
             <span>Boxes detected: <strong style={{ color: '#fff' }}>{ocrData.boxes_count || 0}</strong></span>
           </div>
+
+          {uniqueEntities.length > 0 && (
+            <div style={{ marginTop: '0.9rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)' }}>
+              <div style={{ fontSize: '0.74rem', color: 'var(--text-dim)', marginBottom: '0.45rem' }}>
+                Extracted Named Entities (spaCy NER):
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+                {uniqueEntities.slice(0, 14).map((ent, idx) => (
+                  <span
+                    key={idx}
+                    style={{
+                      fontSize: '0.72rem',
+                      padding: '2px 7px',
+                      borderRadius: '4px',
+                      backgroundColor: 'var(--bg-secondary)',
+                      border: '1px solid var(--border-subtle)',
+                      color: 'var(--text-main)',
+                      fontFamily: 'var(--font-mono)'
+                    }}
+                  >
+                    {ent.text} <span style={{ color: 'var(--accent-blue)' }}>{ent.label}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div style={{

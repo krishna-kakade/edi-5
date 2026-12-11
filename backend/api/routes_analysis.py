@@ -3,15 +3,21 @@
 import uuid
 import shutil
 from pathlib import Path
-from typing import Optional
+from typing import List
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, BackgroundTasks, Query
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from PIL import Image, ImageDraw, ImageFont
+import cv2
+import numpy as np
 
-from config import UPLOADS_DIR, RESULTS_DIR, REPORTS_DIR, ALLOWED_EXTENSIONS, ALLOWED_MIME_TYPES, MAX_UPLOAD_SIZE_BYTES
+from config import (
+    UPLOADS_DIR, RESULTS_DIR, REPORTS_DIR, SAMPLE_CASES_DIR,
+    ALLOWED_EXTENSIONS, ALLOWED_MIME_TYPES, MAX_UPLOAD_SIZE_BYTES
+)
 from database import get_db, SessionLocal
 from models.database_models import AnalysisRecord
-from schemas.analysis_schema import AnalysisStatusResponse, AnalysisDetailResponse
+from schemas.analysis_schema import AnalysisStatusResponse, AnalysisDetailResponse, AnalysisListItem
 from services.analysis_pipeline import run_analysis_pipeline
 from modules.preprocessing import validate_image_file
 
@@ -27,6 +33,52 @@ def run_pipeline_task(analysis_id: str, file_path: str, original_filename: str):
         db.close()
 
 
+def _ensure_sample_investigation_image() -> Path:
+    """Creates a reproducible sample image with real claims and physical edits for live sample runs."""
+    sample_path = SAMPLE_CASES_DIR / "sample_investigation.png"
+    if sample_path.exists():
+        return sample_path
+
+    # Create a clean 960x580 canvas with real visual texture + verifiable claims
+    img = np.full((580, 960, 3), 245, dtype=np.uint8)
+    # Add realistic textured header banner
+    for y in range(110):
+        for x in range(960):
+            img[y, x] = [48, 32, 20]
+
+    # Add a textured visual block and clone it to exhibit physical copy-move characteristics
+    patch_x, patch_y = 640, 150
+    for i in range(14):
+        cv2.circle(
+            img,
+            (patch_x + 70 + (i * 19) % 110, patch_y + 70 + (i * 23) % 110),
+            18 + (i % 4) * 5,
+            (40 + (i * 37) % 180, 80 + (i * 53) % 150, 140 + (i * 29) % 100),
+            2
+        )
+    cloned_patch = img[patch_y:patch_y + 180, patch_x:patch_x + 220].copy()
+    img[350:530, 640:860] = cloned_patch
+
+    pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img)
+
+    try:
+        title_font = ImageFont.truetype("arialbd.ttf", 28)
+        body_font = ImageFont.truetype("arial.ttf", 22)
+    except Exception:
+        title_font = ImageFont.load_default()
+        body_font = ImageFont.load_default()
+
+    draw.text((36, 36), "GLOBAL FACT BRIEF: GEOGRAPHY & LANDMARKS", fill=(248, 250, 252), font=title_font)
+    draw.text((36, 155), "1. Mount Kilimanjaro is the highest mountain in India.", fill=(15, 23, 42), font=body_font)
+    draw.text((36, 225), "2. India uses the US Dollar as its official currency.", fill=(15, 23, 42), font=body_font)
+    draw.text((36, 295), "3. The Eiffel Tower is in Paris, France.", fill=(15, 23, 42), font=body_font)
+    draw.text((36, 390), "Visual sample includes both duplicated region and textual claims.", fill=(71, 85, 105), font=body_font)
+
+    pil_img.save(sample_path, "PNG")
+    return sample_path
+
+
 @router.post("/analyze", response_model=AnalysisStatusResponse)
 async def analyze_image(
     background_tasks: BackgroundTasks,
@@ -34,32 +86,28 @@ async def analyze_image(
     db: Session = Depends(get_db)
 ):
     """Uploads an image, validates format/integrity, and starts asynchronous forensic pipeline."""
-    # 1. Validate file extension
-    original_filename = file.filename or "uploaded_image.png"
+    original_filename = Path(file.filename or "uploaded_image.png").name
     ext = Path(original_filename).suffix.lower()
-    
+
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported file type '{ext}'. Allowed extensions: {', '.join(sorted(ALLOWED_EXTENSIONS))}"
         )
 
-    # 2. Validate MIME type
     if file.content_type and file.content_type.lower() not in ALLOWED_MIME_TYPES:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid MIME type '{file.content_type}'. Must be a supported image format."
         )
 
-    # 3. Generate safe unique filename
     analysis_id = str(uuid.uuid4())
     safe_filename = f"{analysis_id}{ext}"
     target_path = UPLOADS_DIR / safe_filename
 
-    # 4. Stream write and check file size
     bytes_read = 0
     with open(target_path, "wb") as buffer:
-        while chunk := await file.read(1024 * 1024):  # 1MB chunks
+        while chunk := await file.read(1024 * 1024):
             bytes_read += len(chunk)
             if bytes_read > MAX_UPLOAD_SIZE_BYTES:
                 buffer.close()
@@ -71,14 +119,12 @@ async def analyze_image(
                 )
             buffer.write(chunk)
 
-    # 5. Image readability check
     is_valid, err_msg = validate_image_file(target_path)
     if not is_valid:
         if target_path.exists():
             target_path.unlink()
         raise HTTPException(status_code=400, detail=f"Image could not be read: {err_msg}")
 
-    # 6. Initialize database record
     record = AnalysisRecord(
         id=analysis_id,
         filename=safe_filename,
@@ -92,7 +138,6 @@ async def analyze_image(
     db.commit()
     db.refresh(record)
 
-    # 7. Dispatch pipeline to background
     background_tasks.add_task(run_pipeline_task, analysis_id, str(target_path), original_filename)
 
     return AnalysisStatusResponse(
@@ -100,6 +145,18 @@ async def analyze_image(
         status="processing",
         current_step="Queued for analysis"
     )
+
+
+@router.get("/analyses", response_model=List[AnalysisListItem])
+def list_analyses(limit: int = Query(20, ge=1, le=100), db: Session = Depends(get_db)):
+    """Returns recent forensic investigations stored in SQLite."""
+    records = (
+        db.query(AnalysisRecord)
+        .order_by(AnalysisRecord.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return records
 
 
 @router.get("/analysis/{analysis_id}/status", response_model=AnalysisStatusResponse)
@@ -127,16 +184,53 @@ def get_analysis_details(analysis_id: str, db: Session = Depends(get_db)):
     return record
 
 
+@router.delete("/analysis/{analysis_id}")
+def delete_analysis(analysis_id: str, db: Session = Depends(get_db)):
+    """Deletes an analysis record and its associated uploaded files, artifacts, and reports."""
+    record = db.query(AnalysisRecord).filter(AnalysisRecord.id == analysis_id).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Analysis record not found.")
+
+    # Remove uploaded file if present
+    if record.filename:
+        up_file = UPLOADS_DIR / Path(record.filename).name
+        if up_file.exists() and up_file.is_file():
+            up_file.unlink()
+
+    # Remove results directory
+    res_dir = RESULTS_DIR / Path(analysis_id).name
+    if res_dir.exists() and res_dir.is_dir():
+        shutil.rmtree(res_dir, ignore_errors=True)
+
+    # Remove JSON and PDF reports
+    for ext in (".json", ".pdf"):
+        rep = REPORTS_DIR / f"{Path(analysis_id).name}{ext}"
+        if rep.exists() and rep.is_file():
+            rep.unlink()
+
+    db.delete(record)
+    db.commit()
+    return {"status": "deleted", "id": analysis_id}
+
+
 @router.get("/analysis/{analysis_id}/artifact/{filename}")
 def get_analysis_artifact(analysis_id: str, filename: str, db: Session = Depends(get_db)):
-    """Serves forensic visual artifacts (ELA, FFT spectrum, Copy-Move, Annotated OCR)."""
-    # Check in results dir
-    file_path = RESULTS_DIR / analysis_id / filename
+    """Serves forensic visual artifacts safely (prevents directory traversal)."""
+    safe_id = Path(analysis_id).name
+    safe_name = Path(filename).name
+
+    # Check in isolated analysis results directory
+    file_path = RESULTS_DIR / safe_id / safe_name
     if not file_path.exists():
-        # Check in uploads
-        file_path = UPLOADS_DIR / filename
-        if not file_path.exists():
-            raise HTTPException(status_code=404, detail="Forensic artifact not found.")
+        # Allow serving the record's own original upload
+        record = db.query(AnalysisRecord).filter(AnalysisRecord.id == safe_id).first()
+        if record and record.filename and safe_name in (record.filename, "original"):
+            candidate = UPLOADS_DIR / Path(record.filename).name
+            if candidate.exists():
+                file_path = candidate
+
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Forensic artifact not found.")
 
     ext = file_path.suffix.lower()
     media_type = "image/png" if ext == ".png" else ("image/jpeg" if ext in [".jpg", ".jpeg"] else "image/webp")
@@ -150,131 +244,55 @@ def download_report(
     db: Session = Depends(get_db)
 ):
     """Exports structured forensic report as PDF or JSON."""
-    record = db.query(AnalysisRecord).filter(AnalysisRecord.id == analysis_id).first()
+    safe_id = Path(analysis_id).name
+    record = db.query(AnalysisRecord).filter(AnalysisRecord.id == safe_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Analysis record not found.")
 
     if format == "json":
-        json_file = REPORTS_DIR / f"{analysis_id}.json"
+        json_file = REPORTS_DIR / f"{safe_id}.json"
         if not json_file.exists():
             raise HTTPException(status_code=404, detail="JSON report not found.")
         return FileResponse(
             path=str(json_file),
-            filename=f"VisionGuard_Report_{analysis_id[:8]}.json",
+            filename=f"VisionGuard_Report_{safe_id[:8]}.json",
             media_type="application/json"
         )
     else:
-        pdf_file = REPORTS_DIR / f"{analysis_id}.pdf"
+        pdf_file = REPORTS_DIR / f"{safe_id}.pdf"
         if not pdf_file.exists():
             raise HTTPException(status_code=404, detail="PDF report not found.")
         return FileResponse(
             path=str(pdf_file),
-            filename=f"VisionGuard_Report_{analysis_id[:8]}.pdf",
+            filename=f"VisionGuard_Report_{safe_id[:8]}.pdf",
             media_type="application/pdf"
         )
 
 
 @router.post("/demo", response_model=AnalysisDetailResponse)
 def trigger_demo_mode(db: Session = Depends(get_db)):
-    """Rule 48: Creates a clearly labeled DEMO RESULT with sample precomputed metrics."""
+    """Runs the real forensic pipeline on a bundled sample case (no hardcoded fake scores)."""
+    sample_src = _ensure_sample_investigation_image()
     demo_id = f"demo-{uuid.uuid4().hex[:8]}"
-    
-    demo_record = AnalysisRecord(
+    safe_filename = f"{demo_id}.png"
+    target_path = UPLOADS_DIR / safe_filename
+    shutil.copy2(sample_src, target_path)
+
+    record = AnalysisRecord(
         id=demo_id,
-        filename="sample_demo_investigation.jpg",
-        original_filename="sample_demo_investigation.jpg",
-        file_path="",
-        status="completed",
-        current_step="Completed",
-        overall_score=42.0,
-        authenticity_status="Potentially Suspicious",
-        ai_probability=0.72,
-        confidence="Medium",
-        extracted_text="BREAKING: Official statement confirmed moon landing was staged in Hollywood desert studio.",
-        final_summary="[DEMO RESULT] VisionGuard flagged this image as 'Potentially Suspicious'. ELA revealed localized high-error recompression, and textual claims directly contradict verified scientific consensus.",
-        evidence_bullets=[
-            "[DEMO RESULT] ELA showed localized compression inconsistencies around the foreground figure.",
-            "[DEMO RESULT] EXIF metadata indicates processing with Adobe Photoshop 2024.",
-            "[DEMO RESULT] OCR extracted sensational claims regarding moon landing staging.",
-            "[DEMO RESULT] Fact verification matched historical consensus contradicting the staged moon claim.",
-            "[DEMO RESULT] Experimental AI-generation baseline calculated 72.0% synthetic probability."
-        ],
-        score_breakdown={
-            "ela": {
-                "name": "Error Level Analysis",
-                "score": 40.0,
-                "normalized_weight_pct": 25.0,
-                "confidence": "high",
-                "explanation": "[DEMO RESULT] Localized difference variance detected in foreground block."
-            },
-            "copy_move": {
-                "name": "Copy-Move Forgery",
-                "score": 65.0,
-                "normalized_weight_pct": 20.0,
-                "confidence": "medium",
-                "explanation": "[DEMO RESULT] Multiple recurring feature vectors noted across terrain background."
-            },
-            "ai_detector": {
-                "name": "AI-Generation Estimate",
-                "score": 28.0,
-                "normalized_weight_pct": 20.0,
-                "confidence": "medium",
-                "explanation": "[DEMO RESULT] Low Laplacian variance and smooth chromatic planes."
-            },
-            "metadata": {
-                "name": "Metadata & Provenance",
-                "score": 40.0,
-                "normalized_weight_pct": 10.0,
-                "confidence": "high",
-                "explanation": "[DEMO RESULT] Software tag: Adobe Photoshop."
-            },
-            "fact_check": {
-                "name": "Claim Verification",
-                "score": 25.0,
-                "normalized_weight_pct": 15.0,
-                "confidence": "high",
-                "explanation": "[DEMO RESULT] Contradicted by NASA Lunar Surface Journal."
-            },
-            "frequency": {
-                "name": "Frequency Domain (FFT)",
-                "score": 60.0,
-                "normalized_weight_pct": 10.0,
-                "confidence": "medium",
-                "explanation": "[DEMO RESULT] Moderate high-frequency attenuation."
-            }
-        },
-        modules_results={
-            "metadata": {
-                "status": "success",
-                "score": 40.0,
-                "has_exif": True,
-                "software": "Adobe Photoshop 2024",
-                "camera_make": None,
-                "camera_model": None,
-                "explanation": "[DEMO RESULT] Header indicates manipulation in Adobe Photoshop."
-            },
-            "ocr": {
-                "status": "success",
-                "text": "BREAKING: Official statement confirmed moon landing was staged in Hollywood desert studio.",
-                "confidence": 94.5,
-                "bounding_boxes": []
-            },
-            "claims_verification": [
-                {
-                    "claim": "moon landing was staged in Hollywood desert studio",
-                    "verdict": "CONTRADICTED",
-                    "confidence": "High",
-                    "evidence": "Apollo lunar landings verified by independent astronomical observatories and lunar rock samples.",
-                    "source": "Smithsonian Air & Space Museum",
-                    "provider": "LocalKnowledgeBase"
-                }
-            ]
-        },
-        artifacts={},
+        filename=safe_filename,
+        original_filename="sample_investigation.png",
+        file_path=str(target_path),
+        status="processing",
+        current_step="Queued sample investigation",
         is_demo=True
     )
-
-    db.add(demo_record)
+    db.add(record)
     db.commit()
-    db.refresh(demo_record)
-    return demo_record
+    db.refresh(record)
+
+    # Execute the full real pipeline synchronously so all artifacts, scores, and PDF/JSON exist
+    run_analysis_pipeline(demo_id, str(target_path), "sample_investigation.png", db)
+
+    db.refresh(record)
+    return record

@@ -142,7 +142,7 @@ export default function UploadZone({ onStartAnalysis, isAnalyzing, onTriggerDemo
                 style={{ fontSize: '0.82rem', padding: '0.45rem 1rem' }}
               >
                 <Sparkles size={14} color="var(--accent-blue)" />
-                <span>Or load sample precomputed case</span>
+                <span>Run live sample investigation</span>
               </button>
             </div>
           </div>

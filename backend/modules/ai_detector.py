@@ -1,27 +1,169 @@
 """AI-Generated Image Detector module for VisionGuard.
 
-Implements an explainable forensic ensemble analyzing multiscale high-frequency residuals,
-Steganalysis Rich Model (SRM) edge derivatives, local entropy dispersion, and radial
-Fourier decay slopes to accurately estimate AI generation and synthetic characteristics.
+Combines a pretrained Vision Transformer / SigLIP synthetic image classifier
+(`Ateeqq/ai-vs-human-image-detector`) with Steganalysis Rich Model (SRM)
+high-frequency noise residuals, residual kurtosis, radial Fourier power decay
+slope, and patch entropy dispersion.
+
+If the neural model cannot be loaded (e.g., offline environment without cached
+weights), transparently degrades to the multiscale forensic heuristic baseline
+flagged as `is_experimental: True`.
 """
 
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional
+import logging
+import os
 import cv2
 import numpy as np
+from PIL import Image
+
+from config import AI_MODEL_NAME
+
+logger = logging.getLogger("visionguard.ai_detector")
+
+_AI_CLASSIFIER = None
+_AI_MODEL_LOAD_FAILED = False
+
+
+def _get_ai_classifier(model_name: str):
+    """Lazily initializes and caches the HuggingFace image-classification pipeline."""
+    global _AI_CLASSIFIER, _AI_MODEL_LOAD_FAILED
+    if _AI_CLASSIFIER is not None:
+        return _AI_CLASSIFIER
+    if _AI_MODEL_LOAD_FAILED:
+        return None
+    try:
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        from transformers import pipeline
+        try:
+            _AI_CLASSIFIER = pipeline("image-classification", model=model_name, device=-1, local_files_only=True)
+        except Exception:
+            _AI_CLASSIFIER = pipeline("image-classification", model=model_name, device=-1)
+        return _AI_CLASSIFIER
+    except Exception as e:
+        logger.warning(f"Pretrained AI detector '{model_name}' unavailable ({e}); using heuristic baseline.")
+        _AI_MODEL_LOAD_FAILED = True
+        return None
 
 
 class AIImageDetector:
-    """Forensic multiscale ensemble detector for identifying synthetic / AI-generated image characteristics."""
+    """Hybrid deep-learning + forensic spectral AI-generated image detector."""
 
-    def __init__(self, model_name: str = "visionguard-forensic-multiscale-v2"):
-        self.model_name = model_name
+    def __init__(self, model_name: Optional[str] = None):
+        self.model_name = model_name or AI_MODEL_NAME
+
+    def _compute_forensic_metrics(self, img_bgr: np.ndarray) -> Dict[str, float]:
+        """Computes SRM high-pass residual, spectral decay slope, and flat-UI telemetry."""
+        h, w = img_bgr.shape[:2]
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        # 1. Laplacian high-pass noise residual
+        lap_kernel = np.array([[0, -1, 0], [-1, 4, -1], [0, -1, 0]], dtype=np.float32)
+        lap_res = cv2.filter2D(gray, -1, lap_kernel)
+        lap_var = float(np.var(lap_res))
+        lap_mean = float(np.mean(lap_res))
+        lap_std = float(np.std(lap_res)) + 1e-6
+        lap_kurtosis = float(np.mean(((lap_res - lap_mean) / lap_std) ** 4))
+
+        # Flat-surface ratio (useful to recognize UI screenshots / digital infographics)
+        flat_ratio = float(np.mean(np.abs(lap_res) <= 1.0))
+
+        # 2. Chromatic saturation mean & std
+        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+        s_channel = hsv[:, :, 1].astype(np.float32)
+        s_mean = float(np.mean(s_channel))
+        s_std = float(np.std(s_channel))
+
+        # 3. Radial Fourier Power Spectrum Decay Slope (beta)
+        f_transform = np.fft.fft2(gray)
+        f_shift = np.fft.fftshift(f_transform)
+        magnitude = np.abs(f_shift)
+
+        cy, cx = h // 2, w // 2
+        y, x = np.ogrid[:h, :w]
+        radii = np.sqrt((x - cx) ** 2 + (y - cy) ** 2).astype(np.int32)
+        max_r = min(cy, cx)
+
+        ring_r, ring_energy = [], []
+        step = max(1, max_r // 30)
+        for r_val in range(5, max_r, step):
+            mask = (radii >= r_val) & (radii < r_val + step)
+            if np.any(mask):
+                ring_r.append(r_val)
+                ring_energy.append(float(np.mean(magnitude[mask])) + 1e-6)
+
+        spectral_slope = 2.0
+        if len(ring_r) >= 5:
+            log_r = np.log(np.array(ring_r, dtype=np.float32))
+            log_e = np.log(np.array(ring_energy, dtype=np.float32))
+            fit = np.polyfit(log_r, log_e, 1)
+            spectral_slope = float(-fit[0])
+
+        # 4. Patch-Level Entropy Dispersion
+        patch_size = 32
+        num_h, num_w = h // patch_size, w // patch_size
+        patch_vars = []
+        if num_h >= 2 and num_w >= 2:
+            for ph in range(min(num_h, 8)):
+                for pw in range(min(num_w, 8)):
+                    patch = gray[ph * patch_size:(ph + 1) * patch_size, pw * patch_size:(pw + 1) * patch_size]
+                    patch_vars.append(float(np.var(patch)))
+            patch_dispersion = float(np.std(patch_vars) / (np.mean(patch_vars) + 1e-5))
+        else:
+            patch_dispersion = 1.0
+
+        return {
+            "laplacian_variance": lap_var,
+            "residual_kurtosis": lap_kurtosis,
+            "spectral_slope": spectral_slope,
+            "patch_dispersion": patch_dispersion,
+            "saturation_mean": s_mean,
+            "saturation_std": s_std,
+            "flat_surface_ratio": flat_ratio,
+        }
+
+    def _heuristic_fallback(self, metrics: Dict[str, float]) -> float:
+        """Transparent heuristic probability estimate used only when pretrained neural weights are unavailable."""
+        lap_var = metrics["laplacian_variance"]
+        lap_kurtosis = metrics["residual_kurtosis"]
+        spectral_slope = metrics["spectral_slope"]
+        patch_dispersion = metrics["patch_dispersion"]
+        s_mean = metrics["saturation_mean"]
+        s_std = metrics["saturation_std"]
+
+        ai_logits = 0.0
+        if lap_var < 45.0:
+            ai_logits += 0.8 * (1.0 - (lap_var / 45.0))
+        elif lap_var > 450.0 and lap_kurtosis < 15.0:
+            ai_logits -= 0.6
+
+        if lap_kurtosis > 25.0:
+            ai_logits += 0.35
+        elif 2.5 <= lap_kurtosis <= 7.0:
+            ai_logits -= 0.3
+
+        if spectral_slope < 1.3 or spectral_slope > 2.8:
+            ai_logits += 0.4
+        elif 1.7 <= spectral_slope <= 2.3:
+            ai_logits -= 0.35
+
+        if patch_dispersion < 0.45:
+            ai_logits += 0.3
+        elif patch_dispersion > 1.2:
+            ai_logits -= 0.25
+
+        if s_mean > 120 and s_std < 35:
+            ai_logits += 0.25
+
+        ai_prob = float(1.0 / (1.0 + np.exp(-(ai_logits - 0.25))))
+        return float(np.clip(ai_prob, 0.05, 0.95))
 
     def detect(self, image_path: Path) -> Dict[str, Any]:
-        """Calculates calibrated AI generation probability based on structural, noise, and spectral metrics."""
+        """Runs pretrained AI-vs-Human vision classification alongside spectral forensic metrics."""
         try:
-            img = cv2.imread(str(image_path))
-            if img is None:
+            img_bgr = cv2.imread(str(image_path))
+            if img_bgr is None:
                 return {
                     "status": "unavailable",
                     "ai_probability": None,
@@ -32,161 +174,87 @@ class AIImageDetector:
                     "explanation": "Image file could not be decoded for AI detection."
                 }
 
-            h, w = img.shape[:2]
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            metrics = self._compute_forensic_metrics(img_bgr)
+            flat_ratio = metrics["flat_surface_ratio"]
+            is_flat_graphic = flat_ratio >= 0.58
 
-            # -------------------------------------------------------------
-            # Feature 1: Steganalysis High-Pass Noise Residuals (SRM Filter)
-            # Real camera sensors possess natural Poisson-Gaussian shot noise.
-            # Generative diffusion/GAN engines exhibit distinct residual kurtosis.
-            # -------------------------------------------------------------
-            # 3x3 Laplacian high-pass filter
-            lap_kernel = np.array([[0, -1, 0], [-1, 4, -1], [0, -1, 0]], dtype=np.float32)
-            lap_res = cv2.filter2D(gray, -1, lap_kernel)
-            lap_var = float(np.var(lap_res))
-            
-            # Kurtosis of high-pass residuals (peakedness vs Gaussian camera noise)
-            lap_mean = float(np.mean(lap_res))
-            lap_std = float(np.std(lap_res)) + 1e-6
-            lap_kurtosis = float(np.mean(((lap_res - lap_mean) / lap_std) ** 4))
+            classifier = _get_ai_classifier(self.model_name)
+            used_neural_model = False
+            ai_prob = None
 
-            # Diagonal 2nd-order edge residual filter
-            diag_kernel = np.array([[-1, 2, -1], [2, -4, 2], [-1, 2, -1]], dtype=np.float32)
-            diag_res = cv2.filter2D(gray, -1, diag_kernel)
-            diag_var = float(np.var(diag_res))
+            if classifier is not None:
+                try:
+                    with Image.open(image_path) as pil_img:
+                        rgb_img = pil_img.convert("RGB")
+                        preds = classifier(rgb_img)
 
-            # -------------------------------------------------------------
-            # Feature 2: Chromatic Channel Covariance & Saturation Consistency
-            # Diffusion models frequently exhibit smooth chroma planes relative to luminance
-            # -------------------------------------------------------------
-            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-            s_channel = hsv[:, :, 1].astype(np.float32)
-            s_mean = float(np.mean(s_channel))
-            s_std = float(np.std(s_channel))
+                    # Extract probability mapped to AI / synthetic class
+                    for pred in preds:
+                        lbl = str(pred.get("label", "")).lower()
+                        if any(tok in lbl for tok in ("ai", "fake", "artificial", "synthetic", "sdxl", "generated")):
+                            ai_prob = float(pred["score"])
+                            break
+                    if ai_prob is None and preds:
+                        # Fallback if label is hum/real
+                        for pred in preds:
+                            lbl = str(pred.get("label", "")).lower()
+                            if any(tok in lbl for tok in ("hum", "real", "natural", "photo")):
+                                ai_prob = 1.0 - float(pred["score"])
+                                break
+                    if ai_prob is not None:
+                        used_neural_model = True
+                        ai_prob = float(np.clip(ai_prob, 0.01, 0.99))
+                except Exception as e:
+                    logger.warning(f"Neural AI detection inference error: {e}")
+                    ai_prob = None
 
-            # Cross-channel gradient correlation (R, G, B channels)
-            b, g, r = cv2.split(img.astype(np.float32))
-            sobel_r = cv2.Sobel(r, cv2.CV_32F, 1, 1, ksize=3)
-            sobel_b = cv2.Sobel(b, cv2.CV_32F, 1, 1, ksize=3)
-            cov_rb = float(np.mean(np.abs(sobel_r - sobel_b))) / (float(np.mean(np.abs(sobel_r))) + 1e-5)
-
-            # -------------------------------------------------------------
-            # Feature 3: Radial Fourier Power Spectrum Decay Slope (beta)
-            # Natural camera optics decay according to power-law 1 / f^beta (beta ~ 1.8-2.2).
-            # Deep generative models exhibit anomalous spectral slope roll-offs.
-            # -------------------------------------------------------------
-            f_transform = np.fft.fft2(gray)
-            f_shift = np.fft.fftshift(f_transform)
-            magnitude = np.abs(f_shift)
-
-            cy, cx = h // 2, w // 2
-            y, x = np.ogrid[:h, :w]
-            radii = np.sqrt((x - cx) ** 2 + (y - cy) ** 2).astype(np.int32)
-            max_r = min(cy, cx)
-
-            # Radial average energy across concentric rings
-            ring_r = []
-            ring_energy = []
-            step = max(1, max_r // 30)
-            for r_val in range(5, max_r, step):
-                mask = (radii >= r_val) & (radii < r_val + step)
-                if np.any(mask):
-                    ring_r.append(r_val)
-                    ring_energy.append(float(np.mean(magnitude[mask])) + 1e-6)
-
-            spectral_slope = 2.0
-            if len(ring_r) >= 5:
-                log_r = np.log(np.array(ring_r, dtype=np.float32))
-                log_e = np.log(np.array(ring_energy, dtype=np.float32))
-                # Linear fit log(E) vs log(r) -> slope
-                fit = np.polyfit(log_r, log_e, 1)
-                spectral_slope = float(-fit[0])  # positive decay rate
-
-            # -------------------------------------------------------------
-            # Feature 4: Local Patch-Level Entropy Dispersion
-            # Natural images have high spatial dispersion in local entropy;
-            # full-frame AI renders have unnatural global texture uniformity.
-            # -------------------------------------------------------------
-            patch_size = 32
-            num_h = h // patch_size
-            num_w = w // patch_size
-            patch_vars = []
-
-            if num_h >= 2 and num_w >= 2:
-                for ph in range(min(num_h, 8)):
-                    for pw in range(min(num_w, 8)):
-                        patch = gray[ph*patch_size:(ph+1)*patch_size, pw*patch_size:(pw+1)*patch_size]
-                        patch_vars.append(float(np.var(patch)))
-                patch_dispersion = float(np.std(patch_vars) / (np.mean(patch_vars) + 1e-5))
+            if not used_neural_model or ai_prob is None:
+                ai_prob = self._heuristic_fallback(metrics)
+                active_model_name = "visionguard-forensic-multiscale-fallback"
+                is_experimental = True
             else:
-                patch_dispersion = 1.0
+                active_model_name = self.model_name
+                is_experimental = False
 
-            # -------------------------------------------------------------
-            # Calibrated Multi-indicator Synthesis
-            # -------------------------------------------------------------
-            # 1. High-frequency noise penalty / bonus
-            ai_logits = 0.0
+            human_prob = float(np.clip(1.0 - ai_prob, 0.01, 0.99))
 
-            # Laplacian variance: natural photos usually have lap_var in [80, 500]
-            if lap_var < 45.0:
-                # Extreme smooth render (common in synthetic faces/diffusion)
-                ai_logits += 0.8 * (1.0 - (lap_var / 45.0))
-            elif lap_var > 450.0 and lap_kurtosis < 15.0:
-                # Authentic optical sensor grain
-                ai_logits -= 0.6
-
-            # Residual kurtosis: natural noise is near-Gaussian (kurtosis 3-8). Heavy synthetic artifacts spike kurtosis > 25.
-            if lap_kurtosis > 25.0:
-                ai_logits += 0.35
-            elif 2.5 <= lap_kurtosis <= 7.0:
-                ai_logits -= 0.3
-
-            # Spectral slope: natural optics decay at 1.7 - 2.3. Slopes < 1.3 or > 2.7 suggest synthetic generation
-            if spectral_slope < 1.3 or spectral_slope > 2.8:
-                ai_logits += 0.4
-            elif 1.7 <= spectral_slope <= 2.3:
-                ai_logits -= 0.35
-
-            # Patch dispersion: synthetic images often have uniform texture variance
-            if patch_dispersion < 0.45:
-                ai_logits += 0.3
-            elif patch_dispersion > 1.2:
-                ai_logits -= 0.25
-
-            # Saturation / Chroma smoothness
-            if s_mean > 120 and s_std < 35:
-                ai_logits += 0.25
-
-            # Logistic sigmoid mapping centered around base prior 0.30
-            # P(AI) = 1 / (1 + exp(-(logits - 0.2)))
-            ai_prob = float(1.0 / (1.0 + np.exp(-(ai_logits - 0.25))))
-            ai_prob = float(np.clip(ai_prob, 0.05, 0.95))
-            human_prob = float(np.clip(1.0 - ai_prob, 0.05, 0.95))
-
-            # Confidence determination
-            if ai_prob >= 0.75 or ai_prob <= 0.20:
+            if ai_prob >= 0.78 or ai_prob <= 0.22:
                 confidence = "high"
             elif ai_prob >= 0.60 or ai_prob <= 0.35:
                 confidence = "medium"
             else:
                 confidence = "low"
 
-            if ai_prob >= 0.65:
-                explanation = (
-                    f"Multiscale analysis identified elevated synthetic characteristics (estimated probability: {ai_prob*100:.1f}%). "
-                    f"Detected anomalous spectral roll-off (slope: {spectral_slope:.2f}), "
-                    f"atypical residual kurtosis ({lap_kurtosis:.1f}), and low sensor shot noise."
+            ui_note = ""
+            if is_flat_graphic:
+                ui_note = (
+                    f" Note: High flat-surface pixel ratio ({flat_ratio*100:.0f}%) detected, "
+                    "characteristic of digital screenshots, slides, or rendered infographics rather than optical camera photographs."
                 )
-            elif ai_prob <= 0.35:
-                explanation = (
-                    f"Statistical and spectral indicators align with optical camera capture (synthetic estimate: {ai_prob*100:.1f}%). "
-                    f"Observed natural Fourier power decay (slope: {spectral_slope:.2f}), "
-                    f"healthy sensor noise variance ({lap_var:.1f}), and expected patch entropy dispersion."
-                )
+
+            if used_neural_model:
+                if ai_prob >= 0.65:
+                    explanation = (
+                        f"Vision classifier ({active_model_name}) identified strong synthetic/non-optical image patterns "
+                        f"(AI probability: {ai_prob*100:.1f}%). Auxiliary telemetry: spectral slope {metrics['spectral_slope']:.2f}, "
+                        f"residual kurtosis {metrics['residual_kurtosis']:.1f}.{ui_note}"
+                    )
+                elif ai_prob <= 0.35:
+                    explanation = (
+                        f"Vision classifier ({active_model_name}) assessed this image as consistent with natural camera photography "
+                        f"(synthetic probability: {ai_prob*100:.1f}%). Spectral slope: {metrics['spectral_slope']:.2f}, "
+                        f"sensor noise variance: {metrics['laplacian_variance']:.1f}.{ui_note}"
+                    )
+                else:
+                    explanation = (
+                        f"Vision classifier ({active_model_name}) returned an indeterminate boundary estimate "
+                        f"({ai_prob*100:.1f}% synthetic probability).{ui_note}"
+                    )
             else:
                 explanation = (
-                    f"AI-generation indicators fall in an indeterminate boundary ({ai_prob*100:.1f}%). "
-                    "Sensor noise residuals and spectral slopes show mixed characteristics between optical capture and synthetic post-processing."
+                    f"[Experimental Fallback] Pretrained vision model unavailable; multiscale signal heuristic estimated "
+                    f"{ai_prob*100:.1f}% synthetic probability (spectral slope: {metrics['spectral_slope']:.2f}, "
+                    f"kurtosis: {metrics['residual_kurtosis']:.1f}).{ui_note}"
                 )
 
             return {
@@ -194,14 +262,15 @@ class AIImageDetector:
                 "ai_probability": round(ai_prob, 3),
                 "human_probability": round(human_prob, 3),
                 "confidence": confidence,
-                "model_name": self.model_name,
-                "is_experimental": True,
+                "model_name": active_model_name,
+                "is_experimental": is_experimental,
                 "metrics": {
-                    "laplacian_variance": round(lap_var, 2),
-                    "residual_kurtosis": round(lap_kurtosis, 2),
-                    "spectral_slope": round(spectral_slope, 2),
-                    "patch_dispersion": round(patch_dispersion, 2),
-                    "saturation_mean": round(s_mean, 2)
+                    "laplacian_variance": round(metrics["laplacian_variance"], 2),
+                    "residual_kurtosis": round(metrics["residual_kurtosis"], 2),
+                    "spectral_slope": round(metrics["spectral_slope"], 2),
+                    "patch_dispersion": round(metrics["patch_dispersion"], 2),
+                    "saturation_mean": round(metrics["saturation_mean"], 2),
+                    "flat_surface_ratio": round(flat_ratio, 3)
                 },
                 "explanation": explanation
             }

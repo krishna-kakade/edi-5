@@ -6,6 +6,7 @@ with visual artifacts, breakdown tables, evidence summaries, and limitations.
 
 from pathlib import Path
 from typing import Dict, Any
+import html
 import json
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
@@ -106,12 +107,12 @@ def generate_pdf_report(analysis_data: Dict[str, Any], output_path: Path) -> Pat
     )
 
     meta_table_data = [
-        [Paragraph("<b>Analysis ID:</b>", body_style), Paragraph(str(analysis_data.get("id")), body_style),
-         Paragraph("<b>Overall Trust Score:</b>", body_style), Paragraph(f"<b>{score_display}</b>", body_style)],
-        [Paragraph("<b>File Name:</b>", body_style), Paragraph(str(analysis_data.get("original_filename")), body_style),
-         Paragraph("<b>Authenticity Status:</b>", body_style), Paragraph(f"<b>{status_label}</b>", body_style)],
-        [Paragraph("<b>Date:</b>", body_style), Paragraph(str(analysis_data.get("created_at")), body_style),
-         Paragraph("<b>Confidence Level:</b>", body_style), Paragraph(str(analysis_data.get("confidence", "Medium")), body_style)]
+        [Paragraph("<b>Analysis ID:</b>", body_style), Paragraph(html.escape(str(analysis_data.get("id", "N/A"))), body_style),
+         Paragraph("<b>Overall Trust Score:</b>", body_style), Paragraph(f"<b>{html.escape(score_display)}</b>", body_style)],
+        [Paragraph("<b>File Name:</b>", body_style), Paragraph(html.escape(str(analysis_data.get("original_filename", "N/A"))), body_style),
+         Paragraph("<b>Authenticity Status:</b>", body_style), Paragraph(f"<b>{html.escape(str(status_label))}</b>", body_style)],
+        [Paragraph("<b>Date (UTC):</b>", body_style), Paragraph(html.escape(str(analysis_data.get("created_at") or "N/A")), body_style),
+         Paragraph("<b>Confidence Level:</b>", body_style), Paragraph(html.escape(str(analysis_data.get("confidence", "Medium"))), body_style)]
     ]
 
     t_meta = Table(meta_table_data, colWidths=[1.3*inch, 2.2*inch, 1.4*inch, 2.1*inch])
@@ -127,7 +128,7 @@ def generate_pdf_report(analysis_data: Dict[str, Any], output_path: Path) -> Pat
 
     # Executive Summary
     story.append(Paragraph("Executive Summary", h2_style))
-    story.append(Paragraph(analysis_data.get("final_summary", "No summary generated."), body_style))
+    story.append(Paragraph(html.escape(str(analysis_data.get("final_summary") or "No summary generated.")), body_style))
     story.append(Spacer(1, 8))
 
     # Key Evidence & Findings
@@ -135,7 +136,7 @@ def generate_pdf_report(analysis_data: Dict[str, Any], output_path: Path) -> Pat
     if evidence_bullets:
         story.append(Paragraph("Forensic Evidence Breakdown", h2_style))
         for bullet in evidence_bullets:
-            story.append(Paragraph(f"• {bullet}", bullet_style))
+            story.append(Paragraph(f"• {html.escape(str(bullet))}", bullet_style))
         story.append(Spacer(1, 10))
 
     # Score Contribution Breakdown Table
@@ -150,12 +151,14 @@ def generate_pdf_report(analysis_data: Dict[str, Any], output_path: Path) -> Pat
              Paragraph("<b>Finding Summary</b>", body_style)]
         ]
         for key, row in breakdown.items():
+            exp = str(row.get("explanation", ""))
+            exp_short = (exp[:140] + "...") if len(exp) > 140 else exp
             table_rows.append([
-                Paragraph(row.get("name", key), body_style),
-                Paragraph(f"{row.get('score', 'N/A')}", body_style),
-                Paragraph(f"{row.get('normalized_weight_pct', 0)}%", body_style),
-                Paragraph(row.get("confidence", "Medium").capitalize(), body_style),
-                Paragraph(row.get("explanation", "")[:120] + "...", body_style)
+                Paragraph(html.escape(str(row.get("name", key))), body_style),
+                Paragraph(html.escape(f"{row.get('score', 'N/A')}"), body_style),
+                Paragraph(html.escape(f"{row.get('normalized_weight_pct', 0)}%"), body_style),
+                Paragraph(html.escape(str(row.get("confidence", "Medium")).capitalize()), body_style),
+                Paragraph(html.escape(exp_short), body_style)
             ])
 
         t_breakdown = Table(table_rows, colWidths=[1.5*inch, 0.8*inch, 0.9*inch, 0.9*inch, 2.9*inch])
@@ -179,7 +182,7 @@ def generate_pdf_report(analysis_data: Dict[str, Any], output_path: Path) -> Pat
             art_path = artifacts.get(art_key)
             if art_path and Path(art_path).exists():
                 try:
-                    rl_img = RLImage(art_path, width=1.65*inch, height=1.65*inch)
+                    rl_img = RLImage(art_path, width=1.65*inch, height=1.65*inch, kind='proportional')
                     label = art_key.replace("_", " ").upper()
                     art_items.append([rl_img, Paragraph(f"<para align='center'><b>{label}</b></para>", body_style)])
                 except Exception:
@@ -206,16 +209,20 @@ def generate_pdf_report(analysis_data: Dict[str, Any], output_path: Path) -> Pat
     if ocr_data.get("text") or claims_list:
         story.append(Paragraph("Text Extraction & Fact Verification", h2_style))
         if ocr_data.get("text"):
-            story.append(Paragraph(f"<b>Extracted Text:</b> <i>\"{ocr_data['text'][:250]}\"</i>", body_style))
+            ocr_snippet = html.escape(ocr_data['text'][:350])
+            story.append(Paragraph(f"<b>Extracted Text:</b> <i>\"{ocr_snippet}\"</i>", body_style))
             story.append(Spacer(1, 4))
         
         if claims_list:
             for c in claims_list:
                 v = c.get("verdict", "UNVERIFIED")
                 v_color = "#16a34a" if v == "SUPPORTED" else ("#dc2626" if v == "CONTRADICTED" else "#64748b")
+                claim_esc = html.escape(str(c.get('claim', '')))
+                conf_esc = html.escape(str(c.get('confidence', 'Low')))
+                ev_esc = html.escape(str(c.get('evidence', '')))
                 story.append(Paragraph(
-                    f"• <b>Claim:</b> {c.get('claim')} | <font color='{v_color}'><b>[{v}]</b></font> ({c.get('confidence')} Confidence)<br/>"
-                    f"  <b>Evidence:</b> {c.get('evidence')}",
+                    f"• <b>Claim:</b> {claim_esc} | <font color='{v_color}'><b>[{html.escape(v)}]</b></font> ({conf_esc} Confidence)<br/>"
+                    f"  <b>Evidence:</b> {ev_esc}",
                     bullet_style
                 ))
             story.append(Spacer(1, 6))
@@ -227,7 +234,7 @@ def generate_pdf_report(analysis_data: Dict[str, Any], output_path: Path) -> Pat
         "VisionGuard provides AI-assisted forensic analysis. Results are probabilistic "
         "and should not be treated as definitive proof of authenticity or manipulation."
     ))
-    story.append(Paragraph(f"<b>Notice & Limitations:</b> {limitations}", limitations_style))
+    story.append(Paragraph(f"<b>Notice & Limitations:</b> {html.escape(str(limitations))}", limitations_style))
 
     doc.build(story)
     return output_path

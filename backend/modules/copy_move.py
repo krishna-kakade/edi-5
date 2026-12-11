@@ -103,32 +103,74 @@ def detect_copy_move(
                 vectors.append((float(disp_vector[0]), float(disp_vector[1])))
 
         # -------------------------------------------------------------
-        # Directional Displacement Vector Clustering
-        # Genuine copy-move forgeries possess multiple keypoint pairs
-        # sharing identical spatial translation vector (angle and length).
+        # Spatial + Directional Displacement Vector Clustering + Patch NCC
+        # Genuine copy-move forgeries possess multiple keypoint pairs that:
+        # 1. Share an identical spatial translation vector (angle and length)
+        # 2. Are spatially clustered in the source region (contiguous cloned patch)
+        # 3. Exhibit high Normalized Cross-Correlation (NCC) in local texture
         # -------------------------------------------------------------
+        def _patch_ncc(p1: np.ndarray, p2: np.ndarray, half: int = 7) -> float:
+            x1, y1 = int(round(p1[0])), int(round(p1[1]))
+            x2, y2 = int(round(p2[0])), int(round(p2[1]))
+            gh, gw = gray.shape
+            if (x1 - half < 0 or x1 + half + 1 > gw or y1 - half < 0 or y1 + half + 1 > gh or
+                x2 - half < 0 or x2 + half + 1 > gw or y2 - half < 0 or y2 + half + 1 > gh):
+                return 0.0
+            a = gray[y1 - half:y1 + half + 1, x1 - half:x1 + half + 1].astype(np.float32)
+            b = gray[y2 - half:y2 + half + 1, x2 - half:x2 + half + 1].astype(np.float32)
+            a_std, b_std = float(np.std(a)), float(np.std(b))
+            if a_std < 3.0 or b_std < 3.0:
+                return 0.0
+            a_norm = (a - np.mean(a)) / a_std
+            b_norm = (b - np.mean(b)) / b_std
+            return float(np.mean(a_norm * b_norm))
+
+        ncc_verified_pairs: List[Tuple[cv2.KeyPoint, cv2.KeyPoint, np.ndarray]] = []
+        ncc_vectors: List[Tuple[float, float]] = []
+        for kp1, kp2, vec in valid_pairs:
+            p1 = np.array(kp1.pt, dtype=np.float32)
+            p2 = np.array(kp2.pt, dtype=np.float32)
+            if _patch_ncc(p1, p2) >= 0.78:
+                ncc_verified_pairs.append((kp1, kp2, vec))
+                ncc_vectors.append((float(vec[0]), float(vec[1])))
+
+        # Check whether image is a digital UI / document screenshot / infographic
+        # (high flat-surface ratio with axis-aligned repeating buttons/icons/typography)
+        lap_res = cv2.filter2D(gray.astype(np.float32), -1, np.array([[0, -1, 0], [-1, 4, -1], [0, -1, 0]], dtype=np.float32))
+        flat_surface_ratio = float(np.mean(np.abs(lap_res) <= 1.0))
+        is_flat_graphic = flat_surface_ratio >= 0.58
+
         clustered_count = 0
         clustered_pairs = []
 
-        if len(vectors) >= 3:
-            vec_arr = np.array(vectors, dtype=np.float32)
+        if len(ncc_vectors) >= 4:
+            vec_arr = np.array(ncc_vectors, dtype=np.float32)
+            pts1_arr = np.array([kp1.pt for kp1, _, _ in ncc_verified_pairs], dtype=np.float32)
             angles = np.arctan2(vec_arr[:, 1], vec_arr[:, 0])
             mags = np.linalg.norm(vec_arr, axis=1)
 
-            for i in range(len(vectors)):
+            for i in range(len(ncc_vectors)):
+                dx, dy = abs(float(vec_arr[i, 0])), abs(float(vec_arr[i, 1]))
+                # On flat digital UI/infographics, strictly horizontal/vertical shifts are normally grid templates/buttons/glyphs
+                if is_flat_graphic and (dx <= 5.0 or dy <= 5.0):
+                    continue
+
                 consistent_matches = 0
-                for j in range(len(vectors)):
+                for j in range(len(ncc_vectors)):
                     if i != j:
-                        # Angle diff in circular space
+                        # Require BOTH parallel displacement vector AND spatial proximity in source object
+                        src_dist = float(np.linalg.norm(pts1_arr[i] - pts1_arr[j]))
+                        if src_dist > 160.0 or src_dist < 4.0:
+                            continue
                         angle_diff = np.abs(np.arctan2(np.sin(angles[i] - angles[j]), np.cos(angles[i] - angles[j])))
                         mag_diff = abs(mags[i] - mags[j]) / (max(mags[i], mags[j]) + 1e-5)
                         if angle_diff < 0.12 and mag_diff < 0.15:
                             consistent_matches += 1
 
-                # At least 3 other vectors must share the exact parallel translation
+                # At least 3 other nearby pairs must share the exact parallel translation
                 if consistent_matches >= 3:
                     clustered_count += 1
-                    clustered_pairs.append(valid_pairs[i])
+                    clustered_pairs.append(ncc_verified_pairs[i])
 
         # Visualization output
         vis_img = img_bgr.copy()

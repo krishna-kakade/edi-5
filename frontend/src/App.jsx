@@ -1,8 +1,16 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import Navbar from './components/Navbar';
 import Home from './pages/Home';
 import Analysis from './pages/Analysis';
-import { checkHealth, uploadAndAnalyze, getAnalysisStatus, getAnalysisDetails, triggerDemoMode } from './api/api';
+import {
+  checkHealth,
+  uploadAndAnalyze,
+  getAnalysisStatus,
+  getAnalysisDetails,
+  triggerDemoMode,
+  listAnalyses,
+  deleteAnalysis
+} from './api/api';
 
 export default function App() {
   const [healthStatus, setHealthStatus] = useState(null);
@@ -11,19 +19,30 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [currentStep, setCurrentStep] = useState('');
   const [errorMessage, setErrorMessage] = useState(null);
+  const [recentAnalyses, setRecentAnalyses] = useState([]);
 
   const pollIntervalRef = useRef(null);
 
-  // 1. Initial health check on mount
+  const fetchHistory = useCallback(async () => {
+    try {
+      const items = await listAnalyses(15);
+      setRecentAnalyses(Array.isArray(items) ? items : []);
+    } catch {
+      // Backend offline or unavailable; ignore silently
+    }
+  }, []);
+
+  // 1. Initial health check & history load on mount
   useEffect(() => {
     const fetchHealth = async () => {
       const res = await checkHealth();
       setHealthStatus(res);
     };
     fetchHealth();
+    fetchHistory();
     const interval = setInterval(fetchHealth, 15000);
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchHistory]);
 
   // 2. Poll for pipeline status updates while analyzing
   useEffect(() => {
@@ -38,6 +57,7 @@ export default function App() {
             const fullDetails = await getAnalysisDetails(analysisId);
             setAnalysisData(fullDetails);
             setIsAnalyzing(false);
+            fetchHistory();
           } else if (statusRes.status === 'failed') {
             clearInterval(pollIntervalRef.current);
             setIsAnalyzing(false);
@@ -58,7 +78,7 @@ export default function App() {
         clearInterval(pollIntervalRef.current);
       }
     };
-  }, [isAnalyzing, analysisId]);
+  }, [isAnalyzing, analysisId, fetchHistory]);
 
   // 3. User initiates new image upload
   const handleStartAnalysis = async (file) => {
@@ -74,26 +94,55 @@ export default function App() {
     } catch (err) {
       setIsAnalyzing(false);
       const detail = err.response?.data?.detail || err.message || 'Upload failed.';
-      setErrorMessage(detail);
-      alert(`Upload error: ${detail}`);
+      setErrorMessage(`Upload error: ${detail}`);
     }
   };
 
-  // 4. Demo Mode trigger (Rule 48)
+  // 4. Live Sample Investigation trigger
   const handleTriggerDemo = async () => {
     try {
       setErrorMessage(null);
-      setIsAnalyzing(false);
+      setIsAnalyzing(true);
+      setCurrentStep('Running live forensic pipeline on sample investigation...');
+      setAnalysisData(null);
       const demoResult = await triggerDemoMode();
       setAnalysisId(demoResult.id);
       setAnalysisData(demoResult);
       setCurrentStep('Completed');
+      setIsAnalyzing(false);
+      fetchHistory();
     } catch (err) {
-      alert(`Demo mode error: ${err.message}`);
+      setIsAnalyzing(false);
+      const detail = err.response?.data?.detail || err.message || 'Sample run failed.';
+      setErrorMessage(`Sample investigation error: ${detail}`);
     }
   };
 
-  // 5. Reset to home / new scan
+  // 5. Open a past investigation from SQLite history
+  const handleSelectAnalysis = async (selectedId) => {
+    try {
+      setErrorMessage(null);
+      const details = await getAnalysisDetails(selectedId);
+      setAnalysisId(details.id);
+      setAnalysisData(details);
+      setIsAnalyzing(details.status === 'processing');
+      setCurrentStep(details.current_step || 'Completed');
+    } catch (err) {
+      setErrorMessage(`Unable to load analysis record: ${err.message}`);
+    }
+  };
+
+  // 6. Delete a past investigation
+  const handleDeleteAnalysis = async (targetId) => {
+    try {
+      await deleteAnalysis(targetId);
+      setRecentAnalyses((prev) => prev.filter((item) => item.id !== targetId));
+    } catch (err) {
+      setErrorMessage(`Unable to delete record: ${err.message}`);
+    }
+  };
+
+  // 7. Reset to home / new scan
   const handleReset = () => {
     if (pollIntervalRef.current) {
       clearInterval(pollIntervalRef.current);
@@ -103,6 +152,7 @@ export default function App() {
     setIsAnalyzing(false);
     setCurrentStep('');
     setErrorMessage(null);
+    fetchHistory();
   };
 
   return (
@@ -120,6 +170,10 @@ export default function App() {
             onStartAnalysis={handleStartAnalysis}
             isAnalyzing={isAnalyzing}
             onTriggerDemo={handleTriggerDemo}
+            recentAnalyses={recentAnalyses}
+            onSelectAnalysis={handleSelectAnalysis}
+            onDeleteAnalysis={handleDeleteAnalysis}
+            errorMessage={errorMessage}
           />
         ) : (
           <Analysis
@@ -144,7 +198,7 @@ export default function App() {
             <strong>VISIONGUARD</strong> — Explainable Multimodal Forensics & Fact Verification
           </div>
           <div>
-            Built with React · FastAPI · OpenCV · PIL · spaCy
+            Built with React · FastAPI · OpenCV · PyTorch · DeBERTa-NLI · spaCy
           </div>
         </div>
       </footer>

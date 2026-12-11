@@ -17,19 +17,17 @@ export default function AIDetectorCard({ aiData }) {
           <span>AI-Generated Image Probability</span>
         </div>
 
-        {aiData.is_experimental && (
-          <span style={{
-            fontSize: '0.72rem',
-            backgroundColor: 'rgba(59, 130, 246, 0.1)',
-            color: 'var(--accent-blue)',
-            padding: '2px 8px',
-            borderRadius: '4px',
-            border: '1px solid rgba(59, 130, 246, 0.25)',
-            fontFamily: 'var(--font-mono)'
-          }}>
-            Experimental Baseline
-          </span>
-        )}
+        <span style={{
+          fontSize: '0.72rem',
+          backgroundColor: 'rgba(59, 130, 246, 0.1)',
+          color: 'var(--accent-blue)',
+          padding: '2px 8px',
+          borderRadius: '4px',
+          border: '1px solid rgba(59, 130, 246, 0.25)',
+          fontFamily: 'var(--font-mono)'
+        }}>
+          {aiData.is_experimental ? 'Experimental Fallback' : `Neural Model: ${aiData.model_name || 'ViT/SigLIP'}`}
+        </span>
       </div>
 
       {/* Visual probability comparison bar */}
@@ -85,6 +83,9 @@ export default function AIDetectorCard({ aiData }) {
               <div>Spectral Slope: <strong style={{ color: 'var(--text-main)' }}>{aiData.metrics.spectral_slope || 'N/A'}</strong></div>
               <div>Patch Dispersion: <strong style={{ color: 'var(--text-main)' }}>{aiData.metrics.patch_dispersion || 'N/A'}</strong></div>
               <div>Saturation Mean: <strong style={{ color: 'var(--text-main)' }}>{aiData.metrics.saturation_mean}</strong></div>
+              {aiData.metrics.flat_surface_ratio !== undefined && (
+                <div>Flat UI Ratio: <strong style={{ color: 'var(--text-main)' }}>{Math.round(aiData.metrics.flat_surface_ratio * 100)}%</strong></div>
+              )}
             </div>
           )}
         </div>

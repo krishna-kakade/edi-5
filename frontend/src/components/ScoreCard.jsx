@@ -32,7 +32,7 @@ export default function ScoreCard({ score, status, confidence, breakdown, isDemo
           top: '12px',
           right: '12px',
         }}>
-          <span className="badge badge-demo">DEMO RESULT</span>
+          <span className="badge badge-demo">SAMPLE CASE</span>
         </div>
       )}
 
