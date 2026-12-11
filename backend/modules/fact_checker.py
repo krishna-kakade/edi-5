@@ -327,41 +327,52 @@ class WikidataFactCheckProvider(FactCheckProvider):
 
             wiki_url = f"https://www.wikidata.org/wiki/{qid}"
             values_str = ", ".join(values)
+            wikidata_sentence = f"The {prop_label} of {ent} is {values_str}."
 
-            # Check whether any Wikidata value appears in the claim
-            claim_supported = any(self._claim_mentions_value(hypothesis, v) for v in values)
-            # Check whether the claim explicitly names something that is NOT the actual value
-            # (e.g. "US Dollar" when actual values contain only "Indian rupee")
-            claim_contradicted = (
-                not claim_supported
-                and len(values) > 0
-                and not any(
-                    self._claim_mentions_value(hypothesis, v) for v in values
-                )
-            )
-
-            if claim_supported:
+            # Direct match -> high-confidence support
+            if any(self._claim_mentions_value(hypothesis, v) for v in values):
                 return {
                     "verdict": "SUPPORTED",
                     "confidence": "High",
-                    "evidence": (
-                        f"Wikidata confirms: the {prop_label} of {ent} is {values_str}."
-                    ),
+                    "evidence": f"Wikidata confirms: {wikidata_sentence}",
                     "source": wiki_url,
                     "provider": "Wikidata",
                 }
 
-            if claim_contradicted:
-                return {
-                    "verdict": "CONTRADICTED",
-                    "confidence": "High",
-                    "evidence": (
-                        f"Wikidata records the {prop_label} of {ent} as: {values_str}. "
-                        f"This contradicts what the claim states."
-                    ),
-                    "source": wiki_url,
-                    "provider": "Wikidata",
-                }
+            # Evaluate contradiction safely via NLI instead of naive substring mismatch
+            nli = _get_nli_pipeline()
+            if nli is not None:
+                try:
+                    if _NLI_IS_CROSS_ENCODER:
+                        res = nli([{"text": wikidata_sentence, "text_pair": hypothesis}])
+                        if isinstance(res, list):
+                            res = res[0]
+                    else:
+                        res = nli(wikidata_sentence, candidate_labels=[hypothesis, f"not {hypothesis}"])
+                        if isinstance(res, dict) and "labels" in res:
+                            top_label = res["labels"][0]
+                            res = {"label": "entailment" if top_label == hypothesis else "contradiction", "score": res["scores"][0]}
+
+                    lbl = str(res.get("label", "")).lower()
+                    prob = float(res.get("score", 0.0))
+                    if "contradict" in lbl and prob >= 0.80:
+                        return {
+                            "verdict": "CONTRADICTED",
+                            "confidence": "High" if prob >= 0.90 else "Medium",
+                            "evidence": f"Wikidata records that {wikidata_sentence} (NLI contradiction: {prob*100:.1f}%).",
+                            "source": wiki_url,
+                            "provider": "Wikidata + DeBERTa-NLI",
+                        }
+                    if "entail" in lbl and prob >= 0.85:
+                        return {
+                            "verdict": "SUPPORTED",
+                            "confidence": "High" if prob >= 0.90 else "Medium",
+                            "evidence": f"Supported by Wikidata: {wikidata_sentence} (NLI entailment: {prob*100:.1f}%).",
+                            "source": wiki_url,
+                            "provider": "Wikidata + DeBERTa-NLI",
+                        }
+                except Exception as e:
+                    logger.warning(f"Wikidata NLI validation error: {e}")
 
         return {
             "verdict": "UNVERIFIED",
@@ -381,6 +392,7 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
     def __init__(self):
         self._article_cache: Dict[int, Dict[str, Any]] = {}
         self._search_cache: Dict[str, List[int]] = {}
+        self._snippet_cache: Dict[int, List[Tuple[str, str]]] = {}
         self._session = requests.Session()
         self._session.headers.update(self.HEADERS)
 
@@ -405,11 +417,19 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
             "list": "search",
             "srsearch": query,
             "srlimit": limit,
+            "srprop": "snippet",
             "format": "json"
         })
         if data:
             hits = data.get("query", {}).get("search", [])
-            ids = [h["pageid"] for h in hits if "pageid" in h]
+            ids = []
+            for h in hits:
+                pid = h.get("pageid")
+                if pid is not None:
+                    ids.append(pid)
+                    raw_snip = re.sub(r"<[^>]+>", "", h.get("snippet", "")).strip()
+                    if raw_snip:
+                        self._snippet_cache.setdefault(pid, []).append((h.get("title", "Wikipedia"), raw_snip))
             self._search_cache[query] = ids
             return ids
         return []
@@ -421,7 +441,8 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
                 "action": "query",
                 "pageids": "|".join(str(pid) for pid in missing[:6]),
                 "prop": "extracts|info",
-                "exchars": 12000,
+                "exintro": 1,
+                "exlimit": "max",
                 "explaintext": 1,
                 "inprop": "url",
                 "format": "json"
@@ -431,11 +452,13 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
                 for pid_str, pdata in pages.items():
                     pid = int(pid_str)
                     extract = (pdata.get("extract") or "").strip()
-                    if extract:
+                    snips = [s for _, s in self._snippet_cache.get(pid, [])]
+                    combined = "\n".join([p for p in [extract, *snips] if p]).strip()
+                    if combined:
                         self._article_cache[pid] = {
                             "title": pdata.get("title", "Wikipedia"),
                             "url": pdata.get("fullurl") or f"https://en.wikipedia.org/?curid={pid}",
-                            "extract": extract
+                            "extract": combined
                         }
 
         return [self._article_cache[pid] for pid in page_ids if pid in self._article_cache]
