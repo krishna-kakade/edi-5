@@ -15,12 +15,12 @@ VisionGuard bridges this gap by combining:
 ---
 
 ## 2. Key Features
-- **Real Error Level Analysis (ELA)**: Computes recompression differentials against controlled JPEG compression levels, measuring standard deviation, maximum error, and anomaly ratios.
-- **Copy-Move Forgery Detection**: Employs ORB/SIFT feature descriptor self-matching with spatial Euclidean distance filtering and translational displacement vector clustering.
+- **Real Error Level Analysis (ELA)**: Computes recompression differentials against controlled JPEG compression levels, measuring block disparity, standard deviation, and maximum error using continuous scoring. PNG and WebP inputs are detected and assigned a neutral score since ELA is only meaningful for JPEG-compressed sources.
+- **Copy-Move Forgery Detection**: Employs ORB/SIFT feature descriptor self-matching with spatial Euclidean distance filtering, NCC patch verification, and translational displacement vector clustering. Scattered keypoint matches without clustering no longer produce false-positive suspicious scores.
 - **2D Fourier Frequency Domain Analysis**: Analyzes high-frequency versus low-frequency spectral roll-off and highlights unnatural periodic grid spikes indicative of GAN or diffusion upsampling artifacts.
-- **Transparent AI-Generation Baseline**: Evaluates chromatic entropy, Laplacian noise variance, and gradient sharpness dynamically, clearly labeled as an experimental estimate.
+- **Calibrated AI-Generation Detector**: Combines a pretrained vision classifier (`Ateeqq/ai-vs-human-image-detector`) with temperature-scaled logit calibration (T=3.5) and a 40/60 blend with a physics-based forensic heuristic (Laplacian variance, spectral slope, kurtosis) to correct the model's systematic overconfidence bias on real photographs.
 - **OCR & Named Entity Recognition**: Safely attempts Tesseract / EasyOCR, passing extracted text to spaCy for entity and claim segmentation.
-- **No-Fabrication Fact Verification**: Verifies claims against trusted databases; if credentials or sources are unavailable, strictly returns `UNVERIFIED` rather than fabricating evidence.
+- **Three-tier Fact Verification**: Verifies claims through Google Fact Check API (if configured), Wikidata structured property lookup (currency, capital, highest point, etc.), and Wikipedia full-text retrieval + DeBERTa-v3 NLI. Returns `UNVERIFIED` rather than fabricating evidence when no source is conclusive.
 - **Multi-Artifact Visual Comparator**: Interactive UI allowing investigators to switch between the original source, ELA difference map, copy-move vector map, FFT magnitude heatmap, and OCR bounding boxes.
 - **Comprehensive Report Generation**: Generates structured JSON exports and professional forensic PDF reports with embedded visual artifacts and evidence tables.
 - **Dedicated Demo Mode**: Allows instant presentation of precomputed forensic cases clearly labeled with `DEMO RESULT` banners.
@@ -218,7 +218,8 @@ Create `backend/.env` using `backend/.env.example` as reference:
 DATABASE_URL=sqlite:///./visionguard.db
 MAX_UPLOAD_SIZE_MB=10
 FACT_CHECK_API_KEY=
-AI_MODEL_NAME=visionguard-forensic-baseline-v1
+AI_MODEL_NAME=Ateeqq/ai-vs-human-image-detector
+NLI_MODEL_NAME=cross-encoder/nli-deberta-v3-small
 ```
 
 ---
@@ -242,23 +243,34 @@ AI_MODEL_NAME=visionguard-forensic-baseline-v1
 
 ### 1. Error Level Analysis (ELA)
 - **Concept**: Repeated JPEG compression reduces error disparity over time. Splicing an uncompressed or differently compressed patch introduces localized high-contrast error levels.
+- **Format awareness**: ELA is only applied meaningfully to JPEG sources. PNG and WebP inputs receive a neutral score with a low-confidence flag since lossless formats produce uniform recompression noise that cannot indicate localized splicing.
+- **Scoring**: Continuous blend of a block-disparity signal and a mean-difference signal, avoiding hard threshold cliff edges that caused large score jumps from small signal changes.
 - **Policy**: High ELA disparity indicates *recompression inconsistency*, not definitive malice.
 
 ### 2. Copy-Move Forgery Detection
-- **Concept**: Uses ORB/SIFT keypoint self-matching with Euclidean spatial distance thresholds. Shift-vector clustering groups keypoints sharing identical displacement vectors.
-- **Policy**: If too few keypoints exist or vectors do not cluster, returns *Insufficient evidence* rather than claiming forgery.
+- **Concept**: Uses ORB/SIFT keypoint self-matching with Euclidean spatial distance thresholds and NCC patch verification. Shift-vector clustering groups keypoints sharing identical displacement vectors.
+- **False-positive fix**: Scattered keypoint matches without parallel-vector clustering (common in natural repetitive textures like brickwork, foliage, and typography) no longer produce a suspicious score. Only confirmed displacement-clustered pairs trigger a low score.
+- **Policy**: If vectors do not cluster, returns *Insufficient evidence* rather than claiming forgery.
 
 ### 3. 2D Fast Fourier Transform (FFT)
 - **Concept**: Natural camera optics exhibit continuous frequency fall-off. Periodic grid spikes often correspond to synthetic GAN or diffusion convolutional upsampling artifacts.
 - **Policy**: Frequency-domain analysis is treated as supporting evidence, not independent proof.
 
-### 4. AI-Generated Image Estimation
-- **Concept**: Evaluates Laplacian high-frequency noise variance, chromatic saturation distributions, and gradient smoothness.
-- **Policy**: Explicitly labeled as an *Experimental Baseline* to prevent misrepresentation.
+### 4. AI-Generated Image Detection
+- **Concept**: Combines the `Ateeqq/ai-vs-human-image-detector` vision classifier with temperature-scaled logit calibration (T=3.5) and a 40/60 blend with a physics-based forensic heuristic (Laplacian variance, spectral slope, residual kurtosis).
+- **Calibration**: The pretrained model is systematically overconfident toward the "artificial" class on real photographs. Temperature scaling softens the raw logit before blending, and the heuristic — grounded in pixel-level signal physics — provides a corrective signal.
+- **Policy**: When running in heuristic-only fallback mode (no cached model weights), the module's weight in the decision engine is halved to prevent an unreliable signal from dominating the score.
 
 ### 5. Fact Verification & Zero Hallucination
-- **Concept**: Extracts text and parses entities with spaCy. Verifies against ground-truth benchmarks or Google Fact Check API.
-- **Policy**: If no source corroborates the assertion, the verdict is strictly **`UNVERIFIED`**, never fabricated.
+- **Concept**: Extracts text with OCR and parses entities and claims with spaCy. Verification runs through three tiers in order: Google Fact Check API (if configured), Wikidata structured property lookup (for currency, capital, highest point, language, etc.), then Wikipedia full-text retrieval scored against a DeBERTa-v3 NLI model.
+- **Wikidata tier**: Resolves the subject entity to a Wikidata QID, fetches the exact property value, and directly compares it against the claim — bypassing the sentence-scoring limitations of Wikipedia free-text extraction.
+- **NLI fix**: The DeBERTa cross-encoder input format was corrected from a bare dict (which caused the pipeline to silently score keys as tokens) to a correctly-wrapped list input.
+- **Policy**: If no source conclusively corroborates or contradicts the assertion, the verdict is strictly **`UNVERIFIED`**, never fabricated.
+
+### 6. Decision Engine Weights & Score Accuracy
+- **Rebalanced weights**: ELA 30%, copy-move 25%, frequency 15%, AI detector 15%, metadata 10%, fact-check 5%. ELA and copy-move receive the highest weights as the most forensically grounded signals.
+- **Metadata neutrality**: Images with no EXIF metadata (stripped by social media platforms) no longer contribute a penalising 60-point score. The metadata module returns `unavailable` when EXIF is absent, excluding it from the weighted average entirely.
+- **Removed hard cap**: A previous cap of `min(score, 40)` triggered on copy-move cluster counts, overriding all other module signals and forcing a "Highly Suspicious" verdict incorrectly. This was removed in favour of the weighted average producing the verdict from all signals together.
 
 ---
 
@@ -283,5 +295,7 @@ All 10 test cases verify:
 
 ## 11. Known Limitations & Future Improvements
 1. **OCR Dependencies**: On systems without Tesseract installed in PATH, OCR gracefully degrades to `unavailable` without crashing the pipeline. Installing Tesseract-OCR binary enables full text extraction.
-2. **Deep Learning AI Models**: For production deployments, heavy vision transformers (e.g. CLIP-based or ResNet-based AI classifiers) can be plugged into `modules/ai_detector.py`.
-3. **Fact Verification API**: Live web search requires a Google Fact Check API key configured in `.env`.
+2. **AI Detector Calibration**: The `Ateeqq/ai-vs-human-image-detector` model has a known overconfidence bias toward "artificial" on real photographs. The current temperature-scaling and forensic-blend calibration significantly reduces this, but accuracy on edge cases (highly-processed photographs, stylised art) remains uncertain.
+3. **ELA Format Limitation**: ELA is only meaningful for JPEG-compressed sources. PNG and WebP images receive a neutral low-confidence score since lossless recompression noise is structurally uniform and uninformative.
+4. **Fact Verification API**: Live Wikidata and Wikipedia lookups require internet access. The Google Fact Check API tier requires a key configured in `.env`. Without internet access, all claims return `UNVERIFIED`.
+5. **NLI Model Download**: The DeBERTa-v3 NLI model (`cross-encoder/nli-deberta-v3-small`) is downloaded from HuggingFace on first use. Subsequent runs use the local cache. In offline environments, only the Wikidata tier (which also requires internet) and Wikipedia tier are unavailable.
