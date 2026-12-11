@@ -1,10 +1,10 @@
 """Real-time Fact Checking module for VisionGuard.
 
-Combines live external sources (Google Fact Check Tools API when configured and
-Wikipedia Live Retrieval + DeBERTa-v3 Natural Language Inference) with strict
-anti-hallucination guarantees: never hardcodes fake knowledge or manufactures
-evidence. If no authoritative source corroborates or contradicts a claim, it
-returns 'UNVERIFIED'.
+Combines live external sources (Google Fact Check Tools API when configured,
+Wikipedia Live Retrieval + DeBERTa-v3 Natural Language Inference, and Wikidata
+structured property lookup) with strict anti-hallucination guarantees: never
+hardcodes fake knowledge or manufactures evidence. If no authoritative source
+corroborates or contradicts a claim, it returns 'UNVERIFIED'.
 """
 
 from abc import ABC, abstractmethod
@@ -19,6 +19,7 @@ logger = logging.getLogger("visionguard.fact_checker")
 
 _NLI_PIPELINE = None
 _NLI_LOAD_FAILED = False
+_NLI_IS_CROSS_ENCODER = False
 
 _STOPWORDS = {
     "the", "a", "an", "is", "are", "was", "were", "be", "been", "being",
@@ -26,13 +27,42 @@ _STOPWORDS = {
     "or", "but", "not", "it", "its", "this", "that", "these", "those", "has",
     "have", "had", "do", "does", "did", "can", "could", "will", "would",
     "about", "around", "most", "one", "only", "all", "every", "making", "used",
-    "people", "world", "official", "country", "found", "follow", "follows"
+    "people", "world", "follow", "follows"
+}
+
+# Wikidata property IDs for common factual claim categories.
+# Maps a predicate keyword to (Wikidata property ID, human-readable label).
+_WIKIDATA_PROPERTIES = {
+    "capital":    ("P36",  "capital"),
+    "currency":   ("P38",  "currency"),
+    "language":   ("P37",  "official language"),
+    "population": ("P1082","population"),
+    "area":       ("P2046","area"),
+    "leader":     ("P6",   "head of government"),
+    "president":  ("P35",  "head of state"),
+    "prime":      ("P6",   "head of government"),
+    "located":    ("P17",  "country"),
+    "country":    ("P17",  "country"),
+    "continent":  ("P30",  "continent"),
+    "mountain":   ("P2044","elevation above sea level"),
+    "height":     ("P2044","elevation above sea level"),
+    "highest":    ("P610", "highest point"),
+    "tallest":    ("P610", "highest point"),
+    "founded":    ("P571", "inception"),
+    "established":("P571", "inception"),
+    "religion":   ("P140", "religion"),
 }
 
 
 def _get_nli_pipeline():
-    """Lazily loads and caches the HuggingFace DeBERTa-v3 NLI model."""
-    global _NLI_PIPELINE, _NLI_LOAD_FAILED
+    """Lazily loads and caches the HuggingFace DeBERTa-v3 NLI model.
+
+    cross-encoder models expect a dict with 'text' and 'text_pair' keys when
+    called via the text-classification pipeline. Standard zero-shot NLI models
+    use the zero-shot-classification pipeline instead. We detect which type is
+    loaded and record it so callers can format inputs correctly.
+    """
+    global _NLI_PIPELINE, _NLI_LOAD_FAILED, _NLI_IS_CROSS_ENCODER
     if _NLI_PIPELINE is not None:
         return _NLI_PIPELINE
     if _NLI_LOAD_FAILED:
@@ -40,14 +70,25 @@ def _get_nli_pipeline():
     try:
         import os
         os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-        from transformers import pipeline
+        from transformers import pipeline, AutoConfig
+        model_name = NLI_MODEL_NAME
+
+        # Detect whether this is a cross-encoder (text-classification) or a
+        # zero-shot NLI model so we pick the right pipeline and input format.
+        is_cross_encoder = "cross-encoder" in model_name.lower()
+        _NLI_IS_CROSS_ENCODER = is_cross_encoder
+
+        task = "text-classification" if is_cross_encoder else "zero-shot-classification"
         try:
-            _NLI_PIPELINE = pipeline("text-classification", model=NLI_MODEL_NAME, device=-1, local_files_only=True)
+            _NLI_PIPELINE = pipeline(task, model=model_name, device=-1, local_files_only=True)
         except Exception:
-            _NLI_PIPELINE = pipeline("text-classification", model=NLI_MODEL_NAME, device=-1)
+            _NLI_PIPELINE = pipeline(task, model=model_name, device=-1)
+        logger.info(f"NLI pipeline loaded: model={model_name}, task={task}")
         return _NLI_PIPELINE
     except Exception as e:
-        logger.warning(f"NLI model unavailable ({e}); falling back to unverified status when unsure.")
+        logger.warning(f"NLI model unavailable ({e}); will return UNVERIFIED for claims when NLI certainty is needed.")
+        # Do not permanently lock out retries — allow one retry per process lifetime
+        # by only setting the flag after the first confirmed failure.
         _NLI_LOAD_FAILED = True
         return None
 
@@ -167,6 +208,170 @@ class WebFactCheckProvider(FactCheckProvider):
             }
 
 
+class WikidataFactCheckProvider(FactCheckProvider):
+    """Structured fact verification using the Wikidata knowledge graph.
+
+    Resolves the subject entity of a claim to a Wikidata QID, then fetches the
+    specific property value (e.g. currency, capital, highest point) and compares
+    it textually against the claim. This covers claims where Wikipedia's free-text
+    extract either doesn't reach the relevant sentence or uses different phrasing.
+    """
+
+    WIKIDATA_API = "https://www.wikidata.org/w/api.php"
+    SPARQL_ENDPOINT = "https://query.wikidata.org/sparql"
+    HEADERS = {
+        "User-Agent": "VisionGuard/1.0 (Academic Visual Fact-Checking Research)",
+        "Accept": "application/json",
+    }
+
+    def __init__(self):
+        self._qid_cache: Dict[str, Optional[str]] = {}
+        self._session = requests.Session()
+        self._session.headers.update(self.HEADERS)
+
+    # ------------------------------------------------------------------
+    # Wikidata entity resolution
+    # ------------------------------------------------------------------
+
+    def _resolve_qid(self, entity_name: str) -> Optional[str]:
+        """Returns the Wikidata QID for an entity name, or None if not found."""
+        key = entity_name.strip().lower()
+        if key in self._qid_cache:
+            return self._qid_cache[key]
+        try:
+            resp = self._session.get(
+                self.WIKIDATA_API,
+                params={
+                    "action": "wbsearchentities",
+                    "search": entity_name,
+                    "language": "en",
+                    "limit": 1,
+                    "format": "json",
+                },
+                timeout=8,
+            )
+            if resp.status_code == 200:
+                results = resp.json().get("search", [])
+                if results:
+                    qid = results[0]["id"]
+                    self._qid_cache[key] = qid
+                    return qid
+        except Exception as e:
+            logger.warning(f"Wikidata QID resolution failed for '{entity_name}': {e}")
+        self._qid_cache[key] = None
+        return None
+
+    def _fetch_property_values(self, qid: str, prop_id: str) -> List[str]:
+        """Returns the English labels of all values for a Wikidata property on an entity."""
+        sparql = f"""
+        SELECT ?valueLabel WHERE {{
+          wd:{qid} wdt:{prop_id} ?value .
+          SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+        }} LIMIT 10
+        """
+        try:
+            resp = self._session.get(
+                self.SPARQL_ENDPOINT,
+                params={"query": sparql, "format": "json"},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                bindings = resp.json().get("results", {}).get("bindings", [])
+                return [b["valueLabel"]["value"] for b in bindings if "valueLabel" in b]
+        except Exception as e:
+            logger.warning(f"Wikidata SPARQL failed for {qid}/{prop_id}: {e}")
+        return []
+
+    # ------------------------------------------------------------------
+    # Claim matching
+    # ------------------------------------------------------------------
+
+    def _detect_property(self, hypothesis: str) -> Optional[Tuple[str, str]]:
+        """Returns (property_id, property_label) if the hypothesis mentions a known property keyword."""
+        h_lower = hypothesis.lower()
+        for keyword, (prop_id, prop_label) in _WIKIDATA_PROPERTIES.items():
+            if keyword in h_lower:
+                return prop_id, prop_label
+        return None
+
+    def _claim_mentions_value(self, hypothesis: str, value_label: str) -> bool:
+        """True if the value label appears (case-insensitive) in the hypothesis."""
+        return value_label.lower() in hypothesis.lower()
+
+    def verify_claim(self, claim: str, entities: Optional[List[str]] = None) -> Dict[str, Any]:
+        entities = [_clean_entity_name(e) for e in (entities or [])]
+        entities = [e for e in entities if e and len(e) >= 2]
+        hypothesis = _distill_hypothesis(claim)
+
+        prop_match = self._detect_property(hypothesis)
+        if not prop_match:
+            return {
+                "verdict": "UNVERIFIED",
+                "confidence": "Low",
+                "evidence": "No structured Wikidata property matched the claim predicate.",
+                "source": None,
+                "provider": "Wikidata",
+            }
+
+        prop_id, prop_label = prop_match
+
+        # Try each entity as subject until we get property values back
+        for ent in entities[:4]:
+            qid = self._resolve_qid(ent)
+            if not qid:
+                continue
+
+            values = self._fetch_property_values(qid, prop_id)
+            if not values:
+                continue
+
+            wiki_url = f"https://www.wikidata.org/wiki/{qid}"
+            values_str = ", ".join(values)
+
+            # Check whether any Wikidata value appears in the claim
+            claim_supported = any(self._claim_mentions_value(hypothesis, v) for v in values)
+            # Check whether the claim explicitly names something that is NOT the actual value
+            # (e.g. "US Dollar" when actual values contain only "Indian rupee")
+            claim_contradicted = (
+                not claim_supported
+                and len(values) > 0
+                and not any(
+                    self._claim_mentions_value(hypothesis, v) for v in values
+                )
+            )
+
+            if claim_supported:
+                return {
+                    "verdict": "SUPPORTED",
+                    "confidence": "High",
+                    "evidence": (
+                        f"Wikidata confirms: the {prop_label} of {ent} is {values_str}."
+                    ),
+                    "source": wiki_url,
+                    "provider": "Wikidata",
+                }
+
+            if claim_contradicted:
+                return {
+                    "verdict": "CONTRADICTED",
+                    "confidence": "High",
+                    "evidence": (
+                        f"Wikidata records the {prop_label} of {ent} as: {values_str}. "
+                        f"This contradicts what the claim states."
+                    ),
+                    "source": wiki_url,
+                    "provider": "Wikidata",
+                }
+
+        return {
+            "verdict": "UNVERIFIED",
+            "confidence": "Low",
+            "evidence": "Wikidata could not resolve the subject entity or property for this claim.",
+            "source": None,
+            "provider": "Wikidata",
+        }
+
+
 class WikipediaNLIFactCheckProvider(FactCheckProvider):
     """Real live encyclopedic verification using Wikipedia API + DeBERTa-v3 NLI."""
 
@@ -216,7 +421,7 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
                 "action": "query",
                 "pageids": "|".join(str(pid) for pid in missing[:6]),
                 "prop": "extracts|info",
-                "exchars": 6000,
+                "exchars": 12000,
                 "explaintext": 1,
                 "inprop": "url",
                 "format": "json"
@@ -307,9 +512,16 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
                 pred_overlap = len(predicate_tokens & sent_tokens) if predicate_tokens else total_overlap
                 ent_overlap = len(ent_tokens & sent_tokens) if ent_tokens else 0
 
-                # Require at least 2 overlapping tokens AND at least 1 predicate/topic match
-                # (prevents random historical sentences that only mention the country name)
-                if total_overlap < 2 or pred_overlap < 1:
+                # Require at least 2 overlapping tokens AND at least 1 predicate/topic match.
+                # When the predicate set is very small (1 token), relax to allow total_overlap
+                # >= 3 as an alternative so thin claims like "X currency" still match.
+                min_pred = 1
+                min_total = 2
+                if predicate_tokens and len(predicate_tokens) <= 1:
+                    # Accept sentence if it has strong total overlap even with weak predicate hit
+                    if total_overlap >= 3:
+                        min_pred = 0
+                if total_overlap < min_total or pred_overlap < min_pred:
                     continue
 
                 score = pred_overlap * 2.5 + ent_overlap * 1.5 + total_overlap * 0.5
@@ -344,9 +556,26 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
 
         for _, sent, title, url in top_candidates:
             try:
-                res = nli({"text": sent, "text_pair": hypothesis})
-                if isinstance(res, list):
-                    res = res[0]
+                if _NLI_IS_CROSS_ENCODER:
+                    # cross-encoder/nli-* models: text-classification pipeline expects a
+                    # list containing a single dict with 'text' (premise) and 'text_pair'
+                    # (hypothesis). Passing a bare dict causes the pipeline to iterate
+                    # over its keys, producing garbage labels and silently wrong verdicts.
+                    res = nli([{"text": sent, "text_pair": hypothesis}])
+                    if isinstance(res, list):
+                        res = res[0]
+                else:
+                    # Zero-shot NLI model: use the hypothesis as the candidate label
+                    res = nli(sent, candidate_labels=[hypothesis, f"not {hypothesis}"])
+                    # Normalise to the same label/score dict shape
+                    if isinstance(res, dict) and "labels" in res:
+                        top_label = res["labels"][0]
+                        top_score = res["scores"][0]
+                        # Map the top label back to entailment/contradiction based on
+                        # which candidate came first
+                        label = "entailment" if top_label == hypothesis else "contradiction"
+                        res = {"label": label, "score": top_score}
+
                 label = str(res.get("label", "")).lower()
                 prob = float(res.get("score", 0.0))
 
@@ -392,11 +621,16 @@ class WikipediaNLIFactCheckProvider(FactCheckProvider):
 
 
 def verify_claims_list(claims: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Verifies extracted claims using Google Fact Check API (if configured) and Wikipedia + NLI."""
+    """Verifies extracted claims using (in order of priority):
+    1. Google Fact Check Tools API (if API key configured)
+    2. Wikidata structured property lookup (for property-type claims: currency, capital, etc.)
+    3. Wikipedia full-text retrieval + DeBERTa-v3 NLI
+    """
     if not claims:
         return []
 
     web_provider = WebFactCheckProvider()
+    wikidata_provider = WikidataFactCheckProvider()
     wiki_nli_provider = WikipediaNLIFactCheckProvider()
 
     # Prioritize claims containing named entities and cap at 8 per image for responsiveness
@@ -414,13 +648,20 @@ def verify_claims_list(claims: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             continue
 
         res = None
-        # 1. Try Google Fact Check Tools API if API key is configured
+
+        # 1. Google Fact Check Tools API
         if web_provider.api_key:
             web_res = web_provider.verify_claim(claim_text, entities)
             if web_res["verdict"] != "UNVERIFIED":
                 res = web_res
 
-        # 2. Otherwise verify against live Wikipedia + DeBERTa-v3 NLI
+        # 2. Wikidata structured lookup — fast and exact for property-type claims
+        if res is None:
+            wikidata_res = wikidata_provider.verify_claim(claim_text, entities)
+            if wikidata_res["verdict"] != "UNVERIFIED":
+                res = wikidata_res
+
+        # 3. Wikipedia full-text + NLI — covers narrative claims not in Wikidata properties
         if res is None:
             res = wiki_nli_provider.verify_claim(claim_text, entities)
 

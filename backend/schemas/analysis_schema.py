@@ -29,6 +29,7 @@ class AnalysisDetailResponse(BaseModel):
     artifacts: Optional[Dict[str, str]] = None
     is_demo: bool = False
     error_message: Optional[str] = None
+    limitations: Optional[str] = None
 
 class AnalysisListItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)

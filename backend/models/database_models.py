@@ -30,3 +30,4 @@ class AnalysisRecord(Base):
     # Metadata flags
     is_demo = Column(Boolean, default=False)
     error_message = Column(Text, nullable=True)
+    limitations = Column(Text, nullable=True)

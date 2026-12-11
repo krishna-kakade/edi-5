@@ -235,6 +235,7 @@ def run_analysis_pipeline(analysis_id: str, file_path_str: str, original_filenam
             rec.score_breakdown = decision_res.get("score_breakdown")
             rec.modules_results = modules_payload
             rec.artifacts = artifacts
+            rec.limitations = decision_res.get("limitations")
             db.commit()
 
         logger.info(f"Analysis completed successfully for id: {analysis_id}")

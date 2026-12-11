@@ -54,7 +54,7 @@ def extract_claims_and_entities(text: str) -> Dict[str, Any]:
             "status": "partial",
             "text": cleaned,
             "entities": [],
-            "claims": [{"claim_text": s, "subject": "Unknown", "entities": []} for s in sentences],
+            "claims": [{"claim_text": s, "subject": "Unknown", "entities": [], "has_named_entities": False} for s in sentences],
             "explanation": "spaCy unavailable; performed basic sentence segmentation."
         }
 
