@@ -189,21 +189,40 @@ class AIImageDetector:
                         preds = classifier(rgb_img)
 
                     # Extract probability mapped to AI / synthetic class
+                    raw_ai_prob = None
                     for pred in preds:
                         lbl = str(pred.get("label", "")).lower()
                         if any(tok in lbl for tok in ("ai", "fake", "artificial", "synthetic", "sdxl", "generated")):
-                            ai_prob = float(pred["score"])
+                            raw_ai_prob = float(pred["score"])
                             break
-                    if ai_prob is None and preds:
-                        # Fallback if label is hum/real
+                    if raw_ai_prob is None and preds:
                         for pred in preds:
                             lbl = str(pred.get("label", "")).lower()
                             if any(tok in lbl for tok in ("hum", "real", "natural", "photo")):
-                                ai_prob = 1.0 - float(pred["score"])
+                                raw_ai_prob = 1.0 - float(pred["score"])
                                 break
-                    if ai_prob is not None:
+
+                    if raw_ai_prob is not None:
                         used_neural_model = True
-                        ai_prob = float(np.clip(ai_prob, 0.01, 0.99))
+                        # The Ateeqq/ai-vs-human-image-detector model is significantly
+                        # overconfident toward the "artificial" class — it routinely outputs
+                        # scores near 1.0 even for real photographs.
+                        #
+                        # Fix 1 — Temperature scaling (T=3.5): divides the logit by T to
+                        # pull extreme probabilities toward the centre. logit(0.99) ≈ 4.6;
+                        # after T=3.5 that becomes ≈1.3 → ~79%, giving the blend room to
+                        # correct downward for real photos.
+                        #
+                        # Fix 2 — Forensic blend: weight the calibrated neural score 40%
+                        # and the physics-based heuristic 60%. The heuristic is grounded in
+                        # pixel-level signal (Laplacian variance, spectral slope, kurtosis)
+                        # that correctly reflects natural camera noise, and the higher weight
+                        # overrides the model's systematic overconfidence bias.
+                        T = 3.5
+                        logit = float(np.log(raw_ai_prob / (1.0 - raw_ai_prob + 1e-9)))
+                        calibrated = float(1.0 / (1.0 + np.exp(-logit / T)))
+                        heuristic = self._heuristic_fallback(metrics)
+                        ai_prob = float(np.clip(0.40 * calibrated + 0.60 * heuristic, 0.01, 0.99))
                 except Exception as e:
                     logger.warning(f"Neural AI detection inference error: {e}")
                     ai_prob = None
