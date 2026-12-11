@@ -76,12 +76,29 @@ def analyze_metadata(file_path: Path) -> Dict[str, Any]:
             confidence = "medium"
             explanation = "Partial EXIF metadata present, but camera hardware provenance is unspecified."
         else:
-            score = 60.0
-            confidence = "low"
-            explanation = (
-                "No EXIF metadata found. Most social media platforms and messaging apps "
-                "automatically strip metadata for privacy reasons. Stripped metadata alone does not indicate manipulation."
-            )
+            # Stripped metadata is neutral — do not score it as suspicious.
+            # Return status=unavailable so the decision engine excludes this
+            # module from the weighted average rather than dragging it down.
+            return {
+                "status": "unavailable",
+                "score": None,
+                "confidence": "low",
+                "has_exif": False,
+                "format": format_name,
+                "dimensions": f"{width}x{height}",
+                "color_mode": mode,
+                "camera_make": None,
+                "camera_model": None,
+                "software": None,
+                "timestamp": None,
+                "has_gps": False,
+                "explanation": (
+                    "No EXIF metadata found. Most social media platforms and messaging apps "
+                    "automatically strip metadata for privacy reasons. Absent metadata alone "
+                    "does not indicate manipulation — this module is excluded from scoring."
+                ),
+                "raw_tags_count": 0
+            }
 
         return {
             "status": "success",

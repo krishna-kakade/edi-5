@@ -207,12 +207,12 @@ def detect_copy_move(
                 f"Possible duplicated regions detected: {clustered_count} feature pairs exhibit aligned spatial displacement. "
                 "May indicate cloning or natural repetitive scene symmetry."
             )
-        elif len(valid_pairs) > 18:
+        elif clustered_count >= 1:
             score = 72.0
-            confidence = "medium"
+            confidence = "low"
             explanation = (
-                f"Detected {len(valid_pairs)} scattered keypoint matches across the image. "
-                "Matches lack parallel vector clustering, characteristic of natural repetitive textures (brickwork, foliage, textiles)."
+                f"One or two displacement-consistent feature pairs detected ({clustered_count}). "
+                "Insufficient evidence to confirm copy-move manipulation; could be natural symmetry."
             )
         else:
             score = 92.0

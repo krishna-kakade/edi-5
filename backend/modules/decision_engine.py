@@ -25,14 +25,18 @@ def evaluate_authenticity(
 ) -> Dict[str, Any]:
     """Dynamically aggregates forensic and verification evidence into a transparent trust score."""
 
-    # Base nominal weights
+    # Base nominal weights.
+    # ELA and copy-move are the most forensically reliable signals for detecting
+    # image manipulation. AI detection is useful but inherently uncertain even
+    # after calibration. Frequency is a supporting signal. Metadata and
+    # fact-check contribute when present but are absent for many real-world images.
     weights_nominal = {
-        "ela": 0.25,
-        "copy_move": 0.20,
-        "ai_detector": 0.20,
+        "ela": 0.30,
+        "copy_move": 0.25,
+        "ai_detector": 0.15,
         "frequency": 0.15,
         "metadata": 0.10,
-        "fact_check": 0.10
+        "fact_check": 0.05
     }
 
     components: Dict[str, Dict[str, Any]] = {}
@@ -63,16 +67,18 @@ def evaluate_authenticity(
     # 3. AI Detector component (invert AI probability: high AI prob = low authenticity score)
     if ai_res.get("status") == "success" and ai_res.get("ai_probability") is not None:
         ai_prob = float(ai_res["ai_probability"])
-        # Score = (1.0 - ai_prob) * 100
         ai_score = round((1.0 - ai_prob) * 100, 1)
+        # When running in experimental/heuristic-only fallback mode, the signal is
+        # less reliable — halve its nominal weight so it doesn't dominate the score.
+        ai_weight = weights_nominal["ai_detector"] * (0.5 if ai_res.get("is_experimental") else 1.0)
         components["ai_detector"] = {
             "name": "AI-Generation Estimate",
             "score": ai_score,
-            "weight": weights_nominal["ai_detector"],
+            "weight": ai_weight,
             "confidence": ai_res.get("confidence", "low"),
             "explanation": ai_res.get("explanation", "")
         }
-        active_weights_sum += weights_nominal["ai_detector"]
+        active_weights_sum += ai_weight
 
     # 4. Frequency component
     if freq_res.get("status") == "success" and freq_res.get("score") is not None:
@@ -165,16 +171,6 @@ def evaluate_authenticity(
     # < 45: Highly Suspicious
     # Or Insufficient Evidence if confidence is low across the board
     
-    # Check if there is a severe red flag (e.g. copy move clusters or genuine ELA block disparity)
-    severe_tampering = (
-        (copy_move_res.get("suspicious_clusters", 0) >= 4) or
-        (ela_res.get("block_disparity", 0) >= 3.5 and ela_res.get("max_difference", 0) > 45.0 and ela_res.get("mean_difference", 0) >= 3.0)
-    )
-
-    if severe_tampering:
-        # Cap score to reflect detected physical manipulation
-        overall_score = min(overall_score, 40.0)
-
     if overall_score >= 75.0:
         authenticity_status = "Likely Authentic"
     elif overall_score >= 45.0:
